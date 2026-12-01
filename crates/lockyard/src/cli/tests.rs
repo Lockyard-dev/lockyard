@@ -1317,6 +1317,44 @@ fn mail_events_cli_hides_json_tombstones() {
 }
 
 #[test]
+fn zone_takeover_cli_parses_force_and_leaves_it_off_by_default() {
+    let forced = Cli::try_parse_from([
+        "lockyard",
+        "zone",
+        "takeover",
+        "5",
+        "--reason",
+        "holder is gone",
+        "--paths",
+        "src",
+        "--force",
+    ])
+    .unwrap();
+    assert!(matches!(
+        forced.command,
+        Command::Zone(ZoneCommand::Takeover {
+            id: 5,
+            ref reason,
+            ref paths,
+            force: true,
+        }) if reason == "holder is gone" && paths.len() == 1 && paths[0] == "src"
+    ));
+    let plain = Cli::try_parse_from([
+        "lockyard",
+        "zone",
+        "takeover",
+        "5",
+        "--reason",
+        "holder is gone",
+    ])
+    .unwrap();
+    assert!(matches!(
+        plain.command,
+        Command::Zone(ZoneCommand::Takeover { force: false, .. })
+    ));
+}
+
+#[test]
 fn zone_wait_free_cli_parses_timeout_without_taking_a_claim() {
     let cli = Cli::try_parse_from([
         "lockyard",

@@ -1649,3 +1649,128 @@ fn zone_wait_free_errors_exit_two_before_and_after_open() {
     );
     assert_eq!(outside.status.code(), Some(2));
 }
+
+#[test]
+fn zone_takeover_force_is_sent_only_when_set_for_cli_and_mcp() {
+    use lockyard_cloud_client::fake::{FakeServer, Reply};
+    let server = FakeServer::start_routed_with_capabilities(&[]);
+    let url = server.url();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".lockyard")).unwrap();
+    std::fs::write(
+        dir.path().join(".lockyard/config.toml"),
+        format!("mode = 'cloud'\nurl = '{url}'\nworkspace = 'team'\n"),
+    )
+    .unwrap();
+    let claim = json!({"id": 5, "session": "alice", "paths": ["src"], "fence": 2});
+    for _ in 0..8 {
+        server.enqueue(
+            "/api/v1/workspace/encryption",
+            Reply::json(
+                200,
+                json!({
+                    "encryption": "off",
+                    "key_id": null,
+                    "workspace_id": "00000000-0000-0000-0000-000000000001"
+                }),
+            ),
+        );
+        server.enqueue(
+            "/api/v1/zones/claims/5/takeover",
+            Reply::json(200, claim.clone()),
+        );
+    }
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lockyard"))
+            .args(args)
+            .current_dir(dir.path())
+            .env("LOCKYARD_TOKEN", "test-token")
+            .env("LOCKYARD_URL", &url)
+            .env("LOCKYARD_AGENT", "alice")
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env_remove("LOCKYARD_TOKEN_FILE")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .output()
+            .unwrap()
+    };
+    let plain = run(&["zone", "takeover", "5", "--reason", "holder is gone"]);
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let forced = run(&[
+        "zone",
+        "takeover",
+        "5",
+        "--reason",
+        "holder is gone",
+        "--force",
+    ]);
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    let blank = run(&["zone", "takeover", "5", "--reason", "  ", "--force"]);
+    assert!(!blank.status.success());
+    let blank_error = String::from_utf8_lossy(&blank.stderr);
+    assert!(
+        blank_error.contains("a takeover needs a reason"),
+        "{blank_error}"
+    );
+    let takeovers: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|seen| seen.path == "/api/v1/zones/claims/5/takeover")
+        .collect();
+    assert_eq!(takeovers.len(), 2, "{:?}", server.requests());
+    assert_eq!(takeovers[0].body, json!({"reason": "holder is gone"}));
+    assert!(takeovers[0].body.get("force").is_none());
+    assert_eq!(
+        takeovers[1].body,
+        json!({"reason": "holder is gone", "force": true})
+    );
+    let state = dir.path().join("state");
+    let config = dir.path().join("config");
+    server.enqueue(
+        "/api/v1/presence",
+        Reply::json(200, json!({"sessions":[{"session":"alice"}]})),
+    );
+    let input = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"zone_takeover",
+        "arguments":{"id":5,"reason":"holder is gone","paths":["src"],"force":true}
+    }});
+    let mcp = mcp_with(
+        dir.path(),
+        "alice",
+        &["--tools", "full"],
+        &[
+            ("LOCKYARD_TOKEN", "test-token"),
+            ("LOCKYARD_URL", &url),
+            ("XDG_RUNTIME_DIR", dir.path().to_str().unwrap()),
+            ("XDG_STATE_HOME", state.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+        ],
+        &format!("{input}\n"),
+    );
+    assert!(
+        mcp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mcp.stderr)
+    );
+    let response: Value = serde_json::from_slice(&mcp.stdout).unwrap();
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let takeovers: Vec<_> = server
+        .requests()
+        .into_iter()
+        .filter(|seen| seen.path == "/api/v1/zones/claims/5/takeover")
+        .collect();
+    assert_eq!(takeovers.len(), 3, "{:?}", server.requests());
+    assert_eq!(
+        takeovers[2].body,
+        json!({"paths": ["src"], "reason": "holder is gone", "force": true})
+    );
+}

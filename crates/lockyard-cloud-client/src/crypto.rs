@@ -3438,6 +3438,26 @@ mod tests {
     }
 
     #[test]
+    fn takeover_force_stays_a_clear_boolean_while_reason_is_encrypted() {
+        let key = WorkspaceKey::from_entropy([21; 32]);
+        let mut body = serde_json::json!({"reason": "silent holder", "force": true});
+        transform_fields_policy(
+            &mut body,
+            "POST",
+            "/api/v1/zones/claims/7/takeover",
+            "w",
+            Some(&key),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(body["force"], true);
+        let reason = body["reason"].as_str().unwrap();
+        assert!(reason.starts_with(PREFIX), "{reason}");
+        assert_eq!(key.decrypt("w", "reason", reason).unwrap(), "silent holder");
+    }
+
+    #[test]
     fn encrypted_session_identity_rejects_unsupported_labels_before_mutation() {
         let key = WorkspaceKey::from_entropy([20; 32]);
         let original = serde_json::json!({"paths":["src"],"note":"work","meta":{"session_label":"Ревью","pid":17}});

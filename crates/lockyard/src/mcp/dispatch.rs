@@ -476,20 +476,22 @@ pub(super) fn run_tool(
             )?)
         }
         "zone_takeover" => {
+            let reason = args.text("reason")?;
+            if reason.trim().is_empty() {
+                return Err(Error::Invalid("a takeover needs a reason".into()));
+            }
+            let force = args.flag("force")?;
             let paths = opened.workspace_zone_paths(cwd, &args.strings("paths")?)?;
             if !paths.is_empty() {
-                return opened.backend.partial_zone(
-                    me()?,
-                    args.id()?,
-                    "takeover",
-                    &json!({"paths":paths,"reason":args.text("reason")?}),
-                );
-            }
-            encode(
-                &opened
+                let mut body = json!({"paths": paths, "reason": reason});
+                if force {
+                    body["force"] = json!(true);
+                }
+                return opened
                     .backend
-                    .takeover(me()?, args.id()?, args.text("reason")?)?,
-            )
+                    .partial_zone(me()?, args.id()?, "takeover", &body);
+            }
+            encode(&opened.backend.takeover(me()?, args.id()?, reason, force)?)
         }
         "zone_dirty" => {
             let (owner, reason) = (args.some_text("owner")?, args.some_text("reason")?);

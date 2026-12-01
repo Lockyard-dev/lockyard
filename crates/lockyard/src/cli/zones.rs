@@ -362,20 +362,30 @@ pub(super) fn run_zone(
             let text = claim_line(&claim, lease);
             output(&claim, text)
         }
-        ZoneCommand::Takeover { id, reason, paths } => {
+        ZoneCommand::Takeover {
+            id,
+            reason,
+            paths,
+            force,
+        } => {
+            if reason.trim().is_empty() {
+                return Err(Error::Invalid("a takeover needs a reason".into()));
+            }
             if !paths.is_empty() {
                 let paths = opened.workspace_zone_paths(cwd, &paths)?;
-                let record = opened.backend.partial_zone(
-                    &resolve_agent(agent)?,
-                    id,
-                    "takeover",
-                    &json!({"paths":paths,"reason":reason}),
-                )?;
+                let mut body = json!({"paths": paths, "reason": reason});
+                if force {
+                    body["force"] = json!(true);
+                }
+                let record =
+                    opened
+                        .backend
+                        .partial_zone(&resolve_agent(agent)?, id, "takeover", &body)?;
                 return output(&record, format!("Z-{id} paths taken"));
             }
             let claim = opened
                 .backend
-                .takeover(&resolve_agent(agent)?, id, &reason)?;
+                .takeover(&resolve_agent(agent)?, id, &reason, force)?;
             let text = claim_line(&claim, lease);
             output(&claim, text)
         }

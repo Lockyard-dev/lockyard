@@ -56236,6 +56236,12 @@
             "items": {
               "type": "string"
             }
+          },
+          "force": {
+            "type": [
+              "null",
+              "boolean"
+            ]
           }
         }
       },

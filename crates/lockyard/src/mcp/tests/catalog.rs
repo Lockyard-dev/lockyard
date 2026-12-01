@@ -608,6 +608,53 @@ fn task_add_schema_lists_every_p0_category_in_description_and_enum() {
     }
 
     #[test]
+    fn zone_takeover_lists_force_and_refuses_a_blank_reason_before_cloud() {
+        let tool = tools(Surface::Full)
+            .into_iter()
+            .find(|tool| tool["name"] == "zone_takeover")
+            .unwrap();
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("unavailable"), "{description}");
+        assert!(description.contains("lead/owner"), "{description}");
+        assert!(description.contains("claude"), "{description}");
+        let properties = &tool["inputSchema"]["properties"];
+        assert_eq!(properties["id"]["type"], "integer");
+        assert_eq!(properties["reason"]["type"], "string");
+        assert_eq!(properties["paths"]["type"], "array");
+        assert_eq!(properties["force"]["type"], "boolean");
+        let required: Vec<&str> = tool["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_str().unwrap())
+            .collect();
+        assert!(required.contains(&"id"));
+        assert!(required.contains(&"reason"));
+        assert!(!required.contains(&"force"));
+        assert!(!required.contains(&"paths"));
+        assert!(tools(Surface::Compact)
+            .iter()
+            .all(|tool| tool["name"] != "zone_takeover"));
+        let dir = project();
+        let blank = call(
+            &dir,
+            "a",
+            "zone_takeover",
+            json!({"id": 5, "reason": "  ", "force": true}),
+        );
+        assert_eq!(blank["isError"], true);
+        assert!(text(&blank).contains("a takeover needs a reason"));
+        let reached = call(
+            &dir,
+            "a",
+            "zone_takeover",
+            json!({"id": 5, "reason": "holder is gone", "paths": ["src"], "force": true}),
+        );
+        assert_eq!(reached["isError"], true);
+        assert!(text(&reached).contains("needs cloud mode"));
+    }
+
+    #[test]
     fn every_listed_tool_is_implemented() {
         let dir = project();
         for tool in [tools(Surface::Compact), tools(Surface::Full)].concat() {

@@ -5,6 +5,10 @@ All notable changes to Lockyard are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.21] - 2026-12-01
+
+- Send `force: true` on `zone takeover --force` and MCP `zone_takeover` only when asked, so a lead with the claude key can take a dead holder's claim (LY-0071).
+
 ## [0.3.20] - 2026-11-26
 
 - Keep pending HTTP replay and admission-time reconciliation, including SQLite contention, within the original call deadline (LY-0057).

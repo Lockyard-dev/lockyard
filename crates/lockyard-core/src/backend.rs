@@ -209,7 +209,7 @@ pub trait Backend {
     fn handover_accept(&mut self, _agent: &str, _id: i64) -> Result<Claim> {
         cloud("zone accept")
     }
-    fn takeover(&mut self, _agent: &str, _id: i64, _reason: &str) -> Result<Claim> {
+    fn takeover(&mut self, _agent: &str, _id: i64, _reason: &str, _force: bool) -> Result<Claim> {
         cloud("zone takeover")
     }
     fn narrow(
@@ -1496,7 +1496,7 @@ mod tests {
                 .map(|_| ()),
             backend.handover("a", 1, "b", None).map(|_| ()),
             backend.handover_accept("a", 1).map(|_| ()),
-            backend.takeover("a", 1, "gone").map(|_| ()),
+            backend.takeover("a", 1, "gone", false).map(|_| ()),
             backend.narrow("a", 1, &[], None).map(|_| ()),
             backend.add_path("a", 1, "x", None).map(|_| ()),
             backend.activity("a", 1, &ActivityRequest::default()),

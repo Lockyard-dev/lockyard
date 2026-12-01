@@ -549,8 +549,8 @@ fn primitive_definitions() -> Vec<Value> {
         ),
         tool_def(
             "zone_takeover",
-            "Take the claim of an unresponsive session, with a reason",
-            json!({"id": int, "reason": text, "paths":paths}),
+            "Take over a claim whose holder is unavailable. force is only for lead/owner, or the claude key when the holder is dead; otherwise the server refuses.",
+            json!({"id": int, "reason": text, "paths": paths, "force": flag}),
             &["id", "reason"],
         ),
         tool_def(

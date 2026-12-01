@@ -134,7 +134,7 @@ pub(super) enum ZoneCommand {
         #[arg(long)]
         fence: Option<i64>,
     },
-    /// Take the claim of an unresponsive session, with a reason.
+    /// Take the claim of an unavailable holder, with a reason.
     Takeover {
         #[arg(long, num_args = 1..)]
         paths: Vec<String>,
@@ -142,6 +142,9 @@ pub(super) enum ZoneCommand {
         id: i64,
         #[arg(long)]
         reason: String,
+        /// Send force=true. Only lead/owner, or the claude key when the holder is dead.
+        #[arg(long)]
+        force: bool,
     },
     /// Uncommitted paths and who owns them.
     #[command(subcommand)]

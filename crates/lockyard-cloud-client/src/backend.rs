@@ -1531,15 +1531,15 @@ impl<T: Transport> Backend for CloudBackend<T> {
         Ok(one(value, "claim")?)
     }
 
-    fn takeover(&mut self, agent: &str, id: i64, reason: &str) -> Result<Claim> {
+    fn takeover(&mut self, agent: &str, id: i64, reason: &str, force: bool) -> Result<Claim> {
         if reason.trim().is_empty() {
             return Err(Error::Invalid("a takeover needs a reason".into()));
         }
-        let value = self.post(
-            agent,
-            format!("/api/v1/zones/claims/{id}/takeover"),
-            &json!({"reason": reason}),
-        )?;
+        let mut body = json!({"reason": reason});
+        if force {
+            body["force"] = json!(true);
+        }
+        let value = self.post(agent, format!("/api/v1/zones/claims/{id}/takeover"), &body)?;
         Ok(one(value, "claim")?)
     }
 
@@ -3100,7 +3100,7 @@ mod tests {
             .unwrap();
         cloud.handover("me", 5, "bob", Some(7)).unwrap();
         cloud.handover_accept("me", 5).unwrap();
-        cloud.takeover("me", 5, "holder is gone").unwrap();
+        cloud.takeover("me", 5, "holder is gone", false).unwrap();
         cloud
             .activity(
                 "me",
@@ -3208,10 +3208,30 @@ mod tests {
     fn a_takeover_needs_a_reason_before_any_request() {
         let (server, mut cloud) = backend(vec![]);
         assert!(matches!(
-            cloud.takeover("me", 1, "  "),
+            cloud.takeover("me", 1, "  ", false),
             Err(Error::Invalid(_))
         ));
         assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn takeover_sends_force_only_when_asked_and_still_refuses_a_blank_reason() {
+        let (server, mut cloud) = backend(vec![claim_json(5), claim_json(5)]);
+        cloud.takeover("me", 5, "holder is gone", false).unwrap();
+        cloud.takeover("me", 5, "holder is gone", true).unwrap();
+        let seen = server.requests();
+        assert_eq!(seen[0].body, json!({"reason": "holder is gone"}));
+        assert!(seen[0].body.get("force").is_none());
+        assert_eq!(
+            seen[1].body,
+            json!({"reason": "holder is gone", "force": true})
+        );
+        let (quiet, mut cloud) = backend(vec![]);
+        assert!(matches!(
+            cloud.takeover("me", 1, "  ", true),
+            Err(Error::Invalid(_))
+        ));
+        assert!(quiet.requests().is_empty());
     }
 
     #[test]
