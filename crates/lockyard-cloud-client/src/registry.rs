@@ -243,7 +243,11 @@ pub(crate) fn task_text_search_with_budget<T: Transport>(
         && !query.uses_local_cursor()
         && query.actor.is_none()
         && query.kind.is_none()
-        && backend.transport.registry_task_search(&backend.session)?
+        && backend.transport.registry_task_search(
+            &backend.session,
+            budget.deadline,
+            &budget.cancellation,
+        )?
         && let Some(page) = indexed_task_search(backend, query, &budget)?
     {
         return Ok(page);

@@ -1176,7 +1176,7 @@ impl Client {
         self.discover(session, None, None, true)
     }
 
-    fn discover(
+    pub(super) fn discover(
         &self,
         session: &str,
         remaining: Option<Duration>,

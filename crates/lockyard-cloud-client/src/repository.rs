@@ -2,11 +2,12 @@
 
 //! A repository-aware view over the workspace transport. The daemon itself remains aggregate.
 
-use crate::{Call, ClientError, Transport, encode};
+use crate::{Call, Cancellation, ClientError, Transport, encode};
 use lockyard_core::proto::PathCheck;
 use lockyard_core::repository::{qualify, relative, validate_id};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 pub struct RepositoryTransport<T> {
     inner: T,
@@ -228,8 +229,13 @@ impl<T: Transport> Transport for RepositoryTransport<T> {
     fn registry_auto_area(&self, session: &str) -> Result<bool, ClientError> {
         self.inner.registry_auto_area(session)
     }
-    fn registry_task_search(&self, session: &str) -> Result<bool, ClientError> {
-        self.inner.registry_task_search(session)
+    fn registry_task_search(
+        &self,
+        session: &str,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> Result<bool, ClientError> {
+        self.inner.registry_task_search(session, deadline, cancellation)
     }
     fn delegated_task_search(
         &self,

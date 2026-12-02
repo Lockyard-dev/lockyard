@@ -58,9 +58,10 @@ remains searchable as text in off mode and on older servers without the policy e
 The local agent runs one search at a time and shares that operation among concurrent
 callers with identical requests in the same authenticated session. A different request
 while the search is running receives a busy error and can be retried. A search has a
-35-second budget across registry reads. When the last agent socket caller disconnects,
-the agent cancels the operation and stops further page requests. A blocking HTTP read
-already in progress can take until its transport timeout to exit.
+35-second budget across protocol negotiation and registry reads. When the budget expires
+or the last agent socket caller disconnects, the search stops waiting for protocol discovery
+or an HTTP worker and sends no further requests. A blocking HTTP read already in progress
+can take until its transport timeout to exit.
 
 A running agent or a reused authenticated client can reuse the indexed copy for up to
 60 seconds when the continuation, session and filters match. Before returning cached hits,

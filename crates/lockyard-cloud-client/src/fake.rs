@@ -538,12 +538,27 @@ fn answer(
             .chain(mode.capabilities.iter().map(String::as_str))
             .collect();
         let reply_body = serde_json::json!({"selected_protocol":selected,"min_protocol":1,"max_protocol":2,"capabilities":capabilities}).to_string();
-        let mut reply = Reply::text(200, &reply_body)
-            .header("Content-Type", "application/json")
-            .header("Lockyard-Protocol", &selected.to_string());
+        let scripted = mode
+            .routes
+            .lock()
+            .unwrap()
+            .get_mut(&path)
+            .and_then(VecDeque::pop_front);
+        let mut reply = scripted.unwrap_or_else(|| {
+            Reply::text(200, &reply_body).header("Content-Type", "application/json")
+        });
+        if !reply
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("Lockyard-Protocol"))
+        {
+            reply = reply.header("Lockyard-Protocol", &selected.to_string());
+        }
         merge_headers(&mut reply, &mode.default_headers);
+        reply.wait();
         let mut response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+            "HTTP/1.1 {} Status\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+            reply.status,
             reply.body.len()
         );
         for (name, value) in &reply.headers {

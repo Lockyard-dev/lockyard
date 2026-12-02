@@ -3758,6 +3758,84 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn task_text_search_agent_frees_slot_while_protocol_discovery_is_blocked() {
+        use lockyard_cloud_client::fake::{FakeServer as HttpFake, Reply as HttpReply};
+
+        let server = HttpFake::start_routed_with_capabilities(&[]);
+        let url = server.url();
+        let (release, gate) = channel();
+        server.enqueue(
+            "/api/v1/protocol",
+            HttpReply::json(
+                200,
+                json!({
+                    "selected_protocol": 2, "min_protocol": 1, "max_protocol": 2, "capabilities": []
+                }),
+            )
+            .gated(gate),
+        );
+        let client =
+            Arc::new(lockyard_cloud_client::Client::new(&url, "fixture-token".into()).unwrap());
+        let holder = Arc::clone(&client);
+        let discovery = thread::spawn(move || holder.negotiated_protocol("discovery-holder"));
+        wait_for("independent discovery to hold the lock", || {
+            !server.discovery_requests().is_empty()
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path(), timing());
+        cfg.url = url;
+        let path = cfg.socket.clone();
+        let daemon = Daemon::start(cfg, client).unwrap();
+        let connect = || {
+            let mut stream = UnixStream::connect(&path).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let envelope = Envelope {
+                workspace: "team".into(),
+                expected_token_id: None,
+                credential_proof: None,
+                delegated: false,
+                request: Request::TaskSearch {
+                    session: "alice".into(),
+                    query: serde_json::from_value(json!({"q":"fixture phrase", "limit":1}))
+                        .unwrap(),
+                },
+            };
+            writeln!(stream, "{}", serde_json::to_string(&envelope).unwrap()).unwrap();
+            stream
+        };
+        let peer = connect();
+        wait_for("search worker to register the session", || {
+            daemon.shared.sessions().contains_key("alice")
+        });
+        drop(peer);
+        let until = Instant::now() + Duration::from_secs(2);
+        let slot_freed = loop {
+            if daemon.shared.task_search_flight.lock().unwrap().is_none() {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let discovery_blocked = !discovery.is_finished();
+        release.send(()).unwrap();
+        discovery.join().unwrap().unwrap();
+        assert!(
+            discovery_blocked && slot_freed,
+            "search slot remained occupied while discovery was blocked"
+        );
+        assert_eq!(server.discovery_requests().len(), 1);
+        assert!(
+            status_peer_reply(&mut connect()).value.unwrap()["tasks"].is_array()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn new_client_038_keeps_037_task_frames_and_explains_rollback() {
         // Frozen serialized Call fields from 0.3.7. Its daemon forwards body as arbitrary JSON,
         // rather than decoding a task DTO that could silently discard the new paths field.

@@ -553,8 +553,13 @@ pub trait Transport: Send + Sync {
     }
 
     /// Whether this transport can try server-side search. The caller still checks the
-    /// authenticated metadata response before sending the phrase.
-    fn registry_task_search(&self, _session: &str) -> Result<bool, ClientError> {
+    /// authenticated metadata response before sending the phrase. Discovery shares the search budget.
+    fn registry_task_search(
+        &self,
+        _session: &str,
+        _deadline: Instant,
+        _cancellation: &Cancellation,
+    ) -> Result<bool, ClientError> {
         Ok(false)
     }
 
@@ -723,8 +728,13 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
     fn registry_auto_area(&self, session: &str) -> Result<bool, ClientError> {
         (**self).registry_auto_area(session)
     }
-    fn registry_task_search(&self, session: &str) -> Result<bool, ClientError> {
-        (**self).registry_task_search(session)
+    fn registry_task_search(
+        &self,
+        session: &str,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> Result<bool, ClientError> {
+        (**self).registry_task_search(session, deadline, cancellation)
     }
     fn delegated_task_search(
         &self,
@@ -1954,7 +1964,12 @@ impl Transport for Client {
         self.negotiated_protocol(session)?;
         Ok(self.registry_auto_area_observed.load(Ordering::Relaxed))
     }
-    fn registry_task_search(&self, session: &str) -> Result<bool, ClientError> {
+    fn registry_task_search(
+        &self,
+        session: &str,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> Result<bool, ClientError> {
         if self.expected_e2ee_workspace.is_some()
             || self.encryption_enabled
             || self.content_key.is_some()
@@ -1966,7 +1981,12 @@ impl Transport for Client {
             return Ok(false);
         }
         Ok(self
-            .negotiated_protocol(session)?
+            .discover(
+                session,
+                Some(deadline.saturating_duration_since(Instant::now())),
+                Some(cancellation),
+                false,
+            )?
             .capabilities
             .contains(registry::TASK_SEARCH_CAPABILITY))
     }
@@ -2592,6 +2612,93 @@ mod tests {
             assert!(cancelled.elapsed() < Duration::from_millis(100));
         });
         assert!(server.requests().is_empty());
+    }
+
+    fn exercise_task_search_protocol_wait(hold_http_worker: bool, cancel: bool) {
+        use std::sync::mpsc;
+
+        let server = FakeServer::start_routed_with_capabilities(&[registry::TASK_SEARCH_CAPABILITY]);
+        let mut client = Client::new(&server.url(), "fixture".into()).unwrap();
+        client.set_http_worker_limit(1);
+        client.negotiated_protocol("me").unwrap();
+        let client = Arc::new(client);
+        client
+            .protocol_state
+            .lock()
+            .unwrap()
+            .cached
+            .as_mut()
+            .unwrap()
+            .obtained = Instant::now() - protocol::CACHE_TTL;
+
+        let blocker = Call::get("me", "/api/v1/registry/items".into());
+        let held_worker =
+            hold_http_worker.then(|| client.http_workers.acquire(&blocker, None).unwrap());
+        let held_discovery = (!hold_http_worker).then(|| client.protocol_discovery.lock().unwrap());
+        let backend = CloudBackend::new(
+            RepositoryTransport::new(Arc::clone(&client), None).unwrap(),
+            "me",
+        );
+        let query = serde_json::from_value(json!({"q":"fixture phrase", "limit":1})).unwrap();
+        let cancellation = Cancellation::new();
+        let (send, receive) = mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let budget = if cancel {
+                    Duration::from_secs(35)
+                } else {
+                    Duration::from_millis(150)
+                };
+                let result = backend.task_text_search_with_budget(
+                    &query,
+                    Instant::now() + budget,
+                    cancellation.clone(),
+                );
+                send.send(result).unwrap();
+            });
+            let result = if cancel {
+                let blocked = receive.recv_timeout(Duration::from_millis(100));
+                cancellation.cancel();
+                blocked.or_else(|_| receive.recv_timeout(Duration::from_secs(2)))
+            } else {
+                receive.recv_timeout(Duration::from_secs(2))
+            };
+            drop(held_discovery);
+            drop(held_worker);
+            result
+        });
+        assert_eq!(
+            server.discovery_requests().len(),
+            1,
+            "stopped search sent another discovery request"
+        );
+        assert!(
+            server.requests().is_empty(),
+            "stopped search sent a registry request"
+        );
+        let error = result
+            .expect("search did not finish while discovery was blocked")
+            .unwrap_err();
+        let expected = if cancel {
+            "local read cancelled"
+        } else if hold_http_worker {
+            "deadline elapsed waiting for an HTTP worker"
+        } else {
+            "deadline elapsed waiting for discovery"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    #[test]
+    fn task_text_search_protocol_cancellation_interrupts_waits() {
+        exercise_task_search_protocol_wait(false, true);
+        exercise_task_search_protocol_wait(true, true);
+    }
+
+    #[test]
+    fn task_text_search_protocol_deadline_interrupts_waits() {
+        exercise_task_search_protocol_wait(false, false);
+        exercise_task_search_protocol_wait(true, false);
     }
 
     #[test]
