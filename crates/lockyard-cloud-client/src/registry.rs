@@ -1,9 +1,42 @@
 // Copyright 2026 The Lockyard Authors. Licensed under the Apache License, Version 2.0.
 
 //! Lossless registry operations shared by CLI and MCP. Server DTOs are returned unchanged.
-use crate::{Call, CloudBackend, Transport, encode};
+use crate::backend::{query as query_string, task_from, task_status};
+use crate::{Call, Cancellation, ClientError, CloudBackend, Transport, encode};
+use lockyard_core::task_id::TaskId;
+use lockyard_core::task_search::{TaskSearch, TaskSearchHit, TaskSearchIndex, TaskSearchPage};
 use lockyard_core::{Error, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufReader, Read};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+const TEXT_SEARCH: &str = "/api/v1/registry/items/search";
+pub(crate) const TASK_SEARCH_CAPABILITY: &str = "registry_task_search_v1";
+const ITEMS: &str = "/api/v1/registry/items";
+const LOCAL_CURSOR: &str = "cloud-task-search-v1:";
+const FETCH_LIMIT: u64 = 100;
+const BATCH_WIRE_LIMIT: u64 = 10 * 1024 * 1024;
+const PAGE_WIRE_BYTES: &str = "_lockyard_task_search_wire_bytes";
+const MAX_CACHED_RECHECKS: usize = 16;
+const SNAPSHOT_TTL: Duration = Duration::from_secs(60);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(35);
+pub(crate) const PAGE_TOO_LARGE: &str = "registry_page_too_large";
+
+/// A single continuation snapshot, owned by one authenticated client and retained only in memory.
+#[derive(Default)]
+pub struct TaskSearchCache(Mutex<Option<TaskSearchSnapshot>>);
+
+struct TaskSearchSnapshot {
+    id: String,
+    session: String,
+    scope: TaskSearch,
+    opened: Instant,
+    index: TaskSearchIndex,
+    versions: HashMap<TaskId, (Option<i64>, i64)>,
+}
 
 fn checked_string_id(id: &str) -> Result<String> {
     lockyard_compat::LegacyCompatibilityV1::task_id(
@@ -25,6 +58,10 @@ pub(crate) fn search<T: Transport>(
     query: &Value,
     ready: bool,
 ) -> Result<Value> {
+    Ok(backend.call_cloud(&registry_call(&backend.session, query, ready)?)?)
+}
+
+fn registry_call(session: &str, query: &Value, ready: bool) -> Result<Call> {
     let allowed: &[&str] = if ready {
         &["actor", "area", "type", "limit"]
     } else {
@@ -65,10 +102,455 @@ pub(crate) fn search<T: Transport>(
     } else {
         format!("?{}", pairs.join("&"))
     };
-    Ok(backend.call_cloud(&Call::get(
-        &backend.session,
+    Ok(Call::get(
+        session,
         format!("/api/v1/registry/{route}{tail}"),
-    ))?)
+    ))
+}
+
+#[derive(Deserialize, Serialize)]
+struct RegistryPage<T> {
+    items: Vec<T>,
+    cursor: Option<String>,
+}
+
+// Deserialize only fields used by the index and its authorization/version checks.
+// In particular, an imported legacy_raw value can be larger than the normal HTTP
+// JSON limit and must never be materialized to search or reauthorize a task.
+#[derive(Deserialize, Serialize)]
+struct SearchItem {
+    id: String,
+    status: String,
+    stage: Option<String>,
+    priority: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
+    acceptance: Option<String>,
+    evidence: Option<Vec<SearchEvidence>>,
+    created_by: Option<String>,
+    updated_at: Option<String>,
+    version: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SearchEvidence {
+    kind: Option<String>,
+    source: Option<String>,
+    value: Option<String>,
+}
+
+pub(crate) fn decode_task_search_read(
+    response: ureq::Response,
+    call: &Call,
+) -> std::result::Result<Value, ClientError> {
+    const MIB: u64 = 1024 * 1024;
+    let (path, query) = call.path.split_once('?').unwrap_or((&call.path, ""));
+    let list = path == ITEMS;
+    // Only an individual DTO gets the expanded wire budget. An import accepts
+    // 16 MiB of legacy_raw, with JSON escaping costing up to six bytes per byte.
+    let limit = if !list || query.split('&').any(|pair| pair == "limit=1") {
+        112 * MIB
+    } else {
+        BATCH_WIRE_LIMIT
+    };
+    let too_large = || {
+        crate::protocol::local(
+            PAGE_TOO_LARGE,
+            &format!("registry response exceeds {} MiB", limit / MIB),
+        )
+    };
+    if response.header("Content-Encoding").is_none()
+        && response
+            .header("Content-Length")
+            .and_then(|length| length.parse::<u64>().ok())
+            .is_some_and(|length| length > limit)
+    {
+        return Err(too_large());
+    }
+    struct CancelledRead<'a, R>(R, &'a Call);
+    impl<R: Read> Read for CancelledRead<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.1.check_cancelled().map_err(io::Error::other)?;
+            self.0.read(buf)
+        }
+    }
+    let mut reader = CancelledRead(response.into_reader(), call).take(limit + 1);
+    let input = BufReader::new(&mut reader);
+    let result = if list {
+        serde_json::from_reader::<_, RegistryPage<SearchItem>>(input).and_then(serde_json::to_value)
+    } else {
+        serde_json::from_reader::<_, SearchItem>(input).and_then(serde_json::to_value)
+    };
+    call.check_cancelled()?;
+    if reader.limit() == 0 {
+        return Err(too_large());
+    }
+    let mut value = result.map_err(|error| {
+        if error.is_io() {
+            ClientError::Transport(error.to_string())
+        } else {
+            ClientError::Decode(error.to_string())
+        }
+    })?;
+    if list {
+        value[PAGE_WIRE_BYTES] = (limit + 1 - reader.limit()).into();
+    }
+    Ok(value)
+}
+
+#[derive(Deserialize)]
+struct RegistrySearchHit {
+    id: TaskId,
+    status: String,
+    priority: Option<String>,
+    title: String,
+    snippet: Option<String>,
+}
+
+pub(crate) fn task_text_search<T: Transport>(
+    backend: &CloudBackend<T>,
+    query: &TaskSearch,
+) -> Result<TaskSearchPage> {
+    query.validate()?;
+    if let Some(result) = backend
+        .transport
+        .delegated_task_search(&backend.session, query)
+    {
+        return result;
+    }
+    task_text_search_with_budget(
+        backend,
+        query,
+        Instant::now() + SEARCH_TIMEOUT,
+        Cancellation::new(),
+    )
+}
+
+pub(crate) fn task_text_search_with_budget<T: Transport>(
+    backend: &CloudBackend<T>,
+    query: &TaskSearch,
+    deadline: Instant,
+    cancellation: Cancellation,
+) -> Result<TaskSearchPage> {
+    query.validate()?;
+    let budget = SearchBudget {
+        deadline,
+        cancellation,
+    };
+    budget.remaining()?;
+    let local_cursor = decode_local_cursor(query.cursor.as_deref())?;
+    if local_cursor.is_none()
+        && !query.uses_local_cursor()
+        && query.actor.is_none()
+        && query.kind.is_none()
+        && backend.transport.registry_task_search(&backend.session)?
+        && let Some(page) = indexed_task_search(backend, query, &budget)?
+    {
+        return Ok(page);
+    }
+    if local_cursor.is_none() && query.cursor.is_some() && !query.uses_local_cursor() {
+        return Err(Error::Invalid(
+            "server task search is unavailable for this cursor; repeat the search from the first page".into(),
+        ));
+    }
+    local_task_search(backend, query, local_cursor, &budget)
+}
+
+struct SearchBudget {
+    deadline: Instant,
+    cancellation: Cancellation,
+}
+
+impl SearchBudget {
+    fn remaining(&self) -> std::result::Result<Duration, ClientError> {
+        self.cancellation.check()?;
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Transport(
+                "task search deadline exceeded".into(),
+            ));
+        }
+        Ok(remaining)
+    }
+
+    fn call<T: Transport>(
+        &self,
+        backend: &CloudBackend<T>,
+        mut call: Call,
+    ) -> std::result::Result<Value, ClientError> {
+        call.deadline_ms = Some(self.remaining()?.as_millis().max(1) as u64);
+        call.cancellation = Some(self.cancellation.clone());
+        backend.call_cloud(&call)
+    }
+}
+
+fn decode_local_cursor(cursor: Option<&str>) -> Result<Option<(&str, &str)>> {
+    let Some(tail) = cursor.and_then(|cursor| cursor.strip_prefix(LOCAL_CURSOR)) else {
+        return Ok(None);
+    };
+    tail.split_once(':')
+        .filter(|(id, _)| id.len() == 26)
+        .map(Some)
+        .ok_or_else(|| Error::Invalid("invalid cloud task search cursor".into()))
+}
+
+fn indexed_task_search<T: Transport>(
+    backend: &CloudBackend<T>,
+    query: &TaskSearch,
+    budget: &SearchBudget,
+) -> Result<Option<TaskSearchPage>> {
+    let get = |path| budget.call(backend, Call::get(&backend.session, path));
+    // A metadata probe also detects encrypted rows left over after encryption was disabled.
+    let probe = match get(format!("{TEXT_SEARCH}?limit=1")) {
+        Ok(value) => value,
+        Err(error) if missing_search_route(&error) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if probe["encrypted_fields_not_searched"].as_bool() != Some(false) {
+        return Ok(None);
+    }
+    let tail = query_string(&[
+        ("q", Some(query.q.trim().into())),
+        ("status", query.status.clone()),
+        ("prefix", query.prefix.clone()),
+        ("area", query.area.clone()),
+        ("priority", query.priority.clone()),
+        ("author", query.author_filter().map(str::to_owned)),
+        ("limit", Some(query.limit.to_string())),
+        ("cursor", query.cursor.clone()),
+    ]);
+    let value = match get(format!("{TEXT_SEARCH}{tail}")) {
+        Ok(value) => value,
+        Err(error) if missing_search_route(&error) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if value["encrypted_fields_not_searched"].as_bool() != Some(false) {
+        return Ok(None);
+    }
+    let page: RegistryPage<RegistrySearchHit> = serde_json::from_value(value)
+        .map_err(|error| Error::Protocol(format!("invalid registry task search page: {error}")))?;
+    let tasks = page
+        .items
+        .into_iter()
+        .map(|hit| TaskSearchHit {
+            id: hit.id,
+            status: task_status(&hit.status).as_str().into(),
+            priority: hit.priority,
+            title: hit.title,
+            snippet: hit.snippet.unwrap_or_default(),
+        })
+        .collect();
+    Ok(Some(TaskSearchPage {
+        tasks,
+        cursor: page.cursor,
+    }))
+}
+
+fn missing_search_route(error: &ClientError) -> bool {
+    matches!(error.status(), Some(404 | 405))
+        || (error.status() == Some(400) && error.code() == Some("invalid_task_id"))
+}
+
+fn local_task_search<T: Transport>(
+    backend: &CloudBackend<T>,
+    query: &TaskSearch,
+    continuation: Option<(&str, &str)>,
+    budget: &SearchBudget,
+) -> Result<TaskSearchPage> {
+    let cache = backend.transport.task_search_cache();
+    let mut query = query.clone();
+    if let Some((_, cursor)) = continuation {
+        query.cursor = Some(cursor.to_owned());
+    }
+    query.validate_local_cursor()?;
+    let mut scope = query.clone();
+    scope.cursor = None;
+    scope.limit = 0;
+    scope.author = query.author_filter().map(str::to_owned);
+
+    if let Some(cache) = cache {
+        let cached = {
+            let mut slot = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.opened.elapsed() >= SNAPSHOT_TTL)
+            {
+                *slot = None;
+            }
+            if let Some(snapshot) = slot.as_ref().filter(|snapshot| {
+                continuation.is_some_and(|(id, _)| snapshot.id == id)
+                    && snapshot.session == backend.session
+                    && snapshot.scope == scope
+            }) {
+                let page = snapshot.page(&query)?;
+                let versions: Vec<_> = page
+                    .tasks
+                    .iter()
+                    .map(|hit| snapshot.versions[&hit.id])
+                    .collect();
+                Some((page, versions, snapshot.id.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((page, versions, id)) = cached {
+            // Rebuild from authorized batches instead of making an unbounded
+            // sequence of individual reads for a large continuation.
+            let visible = if page.tasks.len() <= MAX_CACHED_RECHECKS {
+                still_visible(backend, &page, &versions, budget)
+            } else {
+                Ok(false)
+            };
+            if !matches!(visible, Ok(true)) || page.cursor.is_none() {
+                let mut slot = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.as_ref().is_some_and(|snapshot| snapshot.id == id) {
+                    *slot = None;
+                }
+            }
+            if visible? {
+                budget.remaining()?;
+                return Ok(page);
+            }
+        }
+    }
+
+    let opened = Instant::now();
+    let index = TaskSearchIndex::new()?;
+    let mut versions = HashMap::new();
+    let status = match query.status.as_deref() {
+        None | Some("open") => None,
+        Some("claimed") => Some("active"),
+        Some("accepted") => Some("done"),
+        other => other,
+    };
+    let mut cursor = None;
+    let mut cursors = HashSet::new();
+    let mut fetch_limit = FETCH_LIMIT;
+    loop {
+        let mut call = registry_call(
+            &backend.session,
+            &json!({
+                "status": status, "area": query.area, "priority": query.priority,
+                "type": query.kind, "actor": query.actor, "limit": fetch_limit, "cursor": cursor,
+            }),
+            false,
+        )?;
+        call.strict_task_search_read = true;
+        let value = match budget.call(backend, call) {
+            Ok(value) => value,
+            Err(error)
+                if fetch_limit > 1
+                    && (error.code() == Some(PAGE_TOO_LARGE) || error.status() == Some(413)) =>
+            {
+                fetch_limit /= 2;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let wire_bytes = value[PAGE_WIRE_BYTES].as_u64().filter(|bytes| *bytes > 0);
+        let page: RegistryPage<Value> = serde_json::from_value(value)
+            .map_err(|error| Error::Protocol(format!("invalid registry items page: {error}")))?;
+        // Estimate from bytes consumed before projection (including legacy_raw).
+        // A large singleton keeps the next fetch at one; a small batch restores throughput.
+        if let Some(bytes) = wire_bytes
+            && !page.items.is_empty()
+        {
+            fetch_limit =
+                (BATCH_WIRE_LIMIT * page.items.len() as u64 / bytes).clamp(1, FETCH_LIMIT);
+        }
+        for item in page.items {
+            budget.remaining()?;
+            let mut task = task_from(&item)?;
+            if let Some(stage) = item["stage"].as_str() {
+                task.stage = Some(stage.into());
+            }
+            if query.includes(&task, item["created_by"].as_str().unwrap_or_default())
+                && !versions.contains_key(&task.id)
+            {
+                if item[crate::crypto::TASK_SEARCH_UNREADABLE] == true {
+                    return Err(crate::crypto::task_search_unreadable().into());
+                }
+                let evidence = item["evidence"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| row["value"].as_str());
+                let updated_at = task_search_time(&item)?;
+                index.insert(&task, updated_at, evidence)?;
+                versions.insert(task.id, (item["version"].as_i64(), updated_at));
+            }
+        }
+        let Some(next) = page.cursor else { break };
+        if next.is_empty() || !cursors.insert(next.clone()) {
+            return Err(Error::Protocol(
+                "registry items pagination did not advance".into(),
+            ));
+        }
+        cursor = Some(next);
+    }
+    budget.remaining()?;
+    let snapshot = TaskSearchSnapshot {
+        id: crate::ulid(),
+        session: backend.session.clone(),
+        scope,
+        opened,
+        index: index.finish()?,
+        versions,
+    };
+    let page = snapshot.page(&query)?;
+    budget.remaining()?;
+    if let Some(cache) = cache
+        && page.cursor.is_some()
+        && opened.elapsed() < SNAPSHOT_TTL
+    {
+        *cache.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(snapshot);
+    }
+    Ok(page)
+}
+
+impl TaskSearchSnapshot {
+    fn page(&self, query: &TaskSearch) -> Result<TaskSearchPage> {
+        let mut page = self.index.page(query)?;
+        if let Some(cursor) = page.cursor.as_mut() {
+            *cursor = format!("{LOCAL_CURSOR}{}:{cursor}", self.id);
+        }
+        Ok(page)
+    }
+}
+
+fn task_search_time(item: &Value) -> Result<i64> {
+    match item["updated_at"].as_str() {
+        None => Ok(0),
+        Some(stamp) => lockyard_core::proto::parse_rfc3339_ticks(stamp)
+            .ok_or_else(|| Error::Protocol("invalid registry task updated_at".into())),
+    }
+}
+
+// Reauthorize every returned record before exposing cached plaintext. A changed or
+// hidden record invalidates the snapshot and requires an authoritative rebuild.
+fn still_visible<T: Transport>(
+    backend: &CloudBackend<T>,
+    page: &TaskSearchPage,
+    versions: &[(Option<i64>, i64)],
+    budget: &SearchBudget,
+) -> Result<bool> {
+    for (hit, (version, updated_at)) in page.tasks.iter().zip(versions) {
+        if version.is_none() {
+            return Ok(false);
+        }
+        let mut call = Call::get(&backend.session, format!("{ITEMS}/{}", hit.id));
+        call.strict_task_search_read = true;
+        match budget.call(backend, call) {
+            Ok(item)
+                if item["id"].as_str() == Some(hit.id.as_str())
+                    && item["version"].as_i64() == *version
+                    && task_search_time(&item)? == *updated_at => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.status() == Some(404) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn item_by_id<T: Transport>(
@@ -127,7 +609,9 @@ fn validate_link(kind: &str, version: i64, key: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ClientError;
+    use crate::fake::{FakeServer, Reply};
+    use crate::{Client, WorkspaceKey};
+
     use lockyard_core::Backend;
     use std::sync::Mutex;
 
@@ -156,6 +640,732 @@ mod tests {
         let calls = backend.transport.0.lock().unwrap();
         assert!(calls[0].path.contains("q=x%20%26%20y"));
         assert!(calls[0].path.contains("cursor=a%2Fb"));
+    }
+
+    fn phrase(q: &str) -> TaskSearch {
+        TaskSearch {
+            q: q.into(),
+            status: None,
+            prefix: None,
+            area: None,
+            priority: None,
+            author: None,
+            actor: None,
+            kind: None,
+            limit: 10,
+            cursor: None,
+        }
+    }
+
+    #[test]
+    fn task_text_search_uses_postgres_for_an_unencrypted_workspace_and_keeps_the_cursor() {
+        let server = FakeServer::start_routed_with_capabilities(&[TASK_SEARCH_CAPABILITY]);
+        let cursor = "v1:638999123450000000:FE-2";
+        for (id, next) in [("FE-2", Some(cursor)), ("FE-1", None)] {
+            server.enqueue(
+                TEXT_SEARCH,
+                Reply::json(
+                    200,
+                    json!({
+                        "items": [], "cursor": null, "encrypted_fields_not_searched": false,
+                    }),
+                ),
+            );
+            server.enqueue(TEXT_SEARCH, Reply::json(200, json!({
+                "items": [{"id":id, "status":"ready", "priority":"P2", "title":"Решение владельца",
+                    "snippet":"Решёние владельца"}],
+                "cursor": next, "encrypted_fields_not_searched": false,
+            })));
+        }
+        let backend = CloudBackend::new(
+            Client::new(&server.url(), "test-key".into()).unwrap(),
+            "agent",
+        );
+        let mut query = phrase("решение владельца");
+        query.status = Some("open".into());
+        query.area = Some("front end".into());
+        query.prefix = Some("fe-".into());
+        query.priority = Some("P2".into());
+        query.author = Some("lead:reviewer".into());
+        query.limit = 1;
+        let first = backend.task_text_search(&query).unwrap();
+        assert_eq!(first.tasks[0].id, "FE-2");
+        assert_eq!(first.tasks[0].snippet, "Решёние владельца");
+        assert_eq!(first.cursor.as_deref(), Some(cursor));
+        query.cursor = first.cursor;
+        let second = backend.task_text_search(&query).unwrap();
+        assert_eq!(second.tasks[0].id, "FE-1");
+        assert!(second.cursor.is_none());
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 4);
+        for probe in [&requests[0], &requests[2]] {
+            assert_eq!(probe.path, format!("{TEXT_SEARCH}?limit=1"));
+        }
+        for call in [&requests[1], &requests[3]] {
+            assert!(call.path.starts_with(TEXT_SEARCH));
+            assert!(call.path.contains("q=%D1%80%D0%B5%D1%88"));
+            for filter in [
+                "prefix=fe-",
+                "area=front%20end",
+                "author=lead%3Areviewer",
+                "priority=P2",
+                "status=open",
+                "limit=1",
+            ] {
+                assert!(call.path.contains(filter), "missing filter {filter}");
+            }
+        }
+        assert!(
+            requests[3]
+                .path
+                .contains("cursor=v1%3A638999123450000000%3AFE-2")
+        );
+    }
+
+    #[test]
+    fn task_text_search_uses_fts5_without_sending_q_when_probe_reports_encryption() {
+        let server = FakeServer::start_routed_with_capabilities(&[TASK_SEARCH_CAPABILITY]);
+        server.enqueue(
+            TEXT_SEARCH,
+            Reply::json(
+                200,
+                json!({
+                    "items": [], "cursor": null, "encrypted_fields_not_searched": true,
+                }),
+            ),
+        );
+        server.enqueue(
+            ITEMS,
+            Reply::json(
+                200,
+                json!({
+                    "items": [{"id":"FE-1", "status":"ready", "title":"Решёние владельца"}],
+                    "cursor": null,
+                }),
+            ),
+        );
+        let backend = CloudBackend::new(
+            Client::new(&server.url(), "test-key".into()).unwrap(),
+            "agent",
+        );
+        let page = backend
+            .task_text_search(&phrase("решение владельца"))
+            .unwrap();
+        assert_eq!(page.tasks[0].id, "FE-1");
+        assert_eq!(page.tasks[0].snippet, "Решёние владельца");
+        let routes: Vec<_> = server
+            .requests()
+            .into_iter()
+            .map(|call| call.path)
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                format!("{TEXT_SEARCH}?limit=1"),
+                format!("{ITEMS}?limit=100")
+            ]
+        );
+    }
+
+    #[test]
+    fn task_text_search_keeps_the_phrase_local_if_encryption_changes_after_discovery() {
+        let server = FakeServer::start_routed_with_capabilities(&[TASK_SEARCH_CAPABILITY]);
+        // The first response would confirm a plaintext probe. The next call would see
+        // required encryption, but by then a two-call client would already have sent q.
+        for encrypted in [false, true] {
+            server.enqueue(
+                TEXT_SEARCH,
+                Reply::json(
+                    200,
+                    json!({
+                        "items": [], "cursor": null, "encrypted_fields_not_searched": encrypted
+                    }),
+                ),
+            );
+        }
+        let key = WorkspaceKey::from_entropy([83; 32]);
+        let text = key
+            .encrypt("text-search-test", "body", "private & public")
+            .unwrap();
+        server.enqueue(
+            ITEMS,
+            Reply::json(
+                200,
+                json!({
+                    "items": [{"id":"FE-1", "status":"active", "title":"Title", "body":text}],
+                    "cursor": null
+                }),
+            ),
+        );
+        let backend = CloudBackend::new(
+            Client::new(&server.url(), "test-key".into())
+                .unwrap()
+                .with_content_encryption("text-search-test", Some(key), false),
+            "agent",
+        );
+        let mut wanted = phrase("private & public");
+        wanted.status = Some("claimed".into());
+        wanted.prefix = Some("FE".into());
+        let page = backend.task_text_search(&wanted).unwrap();
+        assert_eq!(page.tasks[0].id, "FE-1");
+        assert_eq!(page.tasks[0].snippet, "private & public");
+        let calls: Vec<_> = server
+            .requests()
+            .into_iter()
+            .map(|call| call.path)
+            .collect();
+        assert_eq!(calls, ["/api/v1/registry/items?limit=100&status=active"]);
+    }
+
+    #[test]
+    fn task_text_search_decrypts_registry_pages_without_transmitting_the_phrase() {
+        let server = FakeServer::start_routed_with_capabilities(&[TASK_SEARCH_CAPABILITY]);
+        server.enqueue(
+            TEXT_SEARCH,
+            Reply::json(
+                200,
+                json!({
+                    "items": [], "cursor": null, "encrypted_fields_not_searched": true
+                }),
+            ),
+        );
+        let key = WorkspaceKey::from_entropy([83; 32]);
+        let encrypt = |field, text| key.encrypt("text-search-test", field, text).unwrap();
+        server.enqueue("/api/v1/registry/items", Reply::json(200, json!({
+            "items": [
+                {"id":"FE-1","status":"ready","priority":"P1","title":"Title","updated_at": "2026-11-28T11:00:00Z",
+                    "acceptance":encrypt("acceptance", "Решение Владельца"),"created_by":"token:id:lead:reviewer"},
+                {"id":"FE-3","status":"done","priority":"P1","title":"Closed","updated_at": "2026-11-28T13:00:00Z",
+                    "body":encrypt("body", "решение владельца"),"created_by":"token:id:lead:reviewer"},
+            ],
+            "cursor": "page/2",
+        })));
+        server.enqueue("/api/v1/registry/items", Reply::json(200, json!({
+            "items": [
+                {"id":"FE-2","status":"review","priority":"P1","title":"Review","updated_at": "2026-11-28T12:00:00Z",
+                    "evidence":[{"kind":"decision","source":"direct_owner","value":encrypt("owner_word", "Ждём решение владельца")}],"created_by":"token:id:lead:reviewer"},
+                {"id":"OTHER-1","status":"ready","priority":"P1","title":"Решение владельца",
+                    "created_by":"token:id:lead:reviewer"},
+            ], "cursor": null,
+        })));
+        let client = Client::new(&server.url(), "test-key".into())
+            .unwrap()
+            .with_content_encryption("text-search-test", Some(key), true);
+        let backend = CloudBackend::new(client, "agent");
+        let mut wanted = phrase("решение владельца");
+        wanted.prefix = Some("fe-".into());
+        wanted.priority = Some("P1".into());
+        wanted.author = Some("lead:reviewer".into());
+        let page = backend.task_text_search(&wanted).unwrap();
+        assert_eq!(page.tasks.len(), 2);
+        assert_eq!(page.tasks[0].id, "FE-2");
+        assert_eq!(page.tasks[0].snippet, "Ждём решение владельца");
+        assert_eq!(page.tasks[1].id, "FE-1");
+        assert_eq!(page.tasks[1].snippet, "Решение Владельца");
+        assert!(page.cursor.is_none());
+        let calls: Vec<_> = server
+            .requests()
+            .into_iter()
+            .map(|call| call.path)
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "/api/v1/registry/items?limit=100&priority=P1",
+                "/api/v1/registry/items?cursor=page%2F2&limit=100&priority=P1",
+            ]
+        );
+    }
+
+    #[test]
+    fn task_text_search_retries_a_large_dto_page_at_the_same_cursor_and_reuses_the_copy() {
+        let server = FakeServer::start_routed_with_capabilities(&[]);
+        let older = json!({"id":"FE-9", "status":"ready", "title":"Title",
+            "version":7,"updated_at":"2026-11-28T12:00:00.123100Z",
+            "evidence":[{"value":"ждём решение владельца"}]});
+        let newer = json!({"id":"FE-1", "status":"review", "title":"Title",
+            "version":9,"updated_at":"2026-11-28T12:00:00.123900Z",
+            "evidence":[{"value":"решение владельца"},{"value":"второе решение владельца"}]});
+        let split = json!({"id":"FE-8", "status":"ready", "title":"Title",
+            "updated_at":"2026-11-28T14:00:00Z",
+            "evidence":[{"value":"решение"},{"value":"владельца"}]});
+        server.enqueue(
+            ITEMS,
+            Reply::json(200, json!({"items":[split], "cursor":"page/2"})),
+        );
+        let large = "\u{1}".repeat(8 * 1024);
+        let evidence = vec![json!({"value":"\u{1}".repeat(1024)}); 12];
+        let rows: Vec<_> = (1..=100).map(|id| json!({"id":format!("D-{id}"),
+            "status":"ready", "title":"Large", "body":large, "acceptance":large, "evidence":evidence})).collect();
+        let oversized = json!({"items":rows, "cursor":null});
+        assert!(oversized.to_string().len() > 10 * 1024 * 1024);
+        server.enqueue(ITEMS, Reply::json(200, oversized));
+        server.enqueue(
+            ITEMS,
+            Reply::json(200, json!({"items":[older, newer], "cursor":null})),
+        );
+        server.enqueue("/api/v1/registry/items/FE-9", Reply::json(200, older));
+        let backend = CloudBackend::new(
+            Client::new(&server.url(), "test-key".into()).unwrap(),
+            "agent",
+        );
+        let mut wanted = phrase("решение владельца");
+        wanted.author = Some(" \t ".into());
+        wanted.limit = 1;
+        let first = backend.task_text_search(&wanted).unwrap();
+        assert_eq!(first.tasks[0].id, "FE-1");
+        assert_eq!(first.tasks[0].snippet, "решение владельца");
+        assert!(first.cursor.is_some());
+        wanted.cursor = first.cursor;
+        wanted.author = None;
+        let second = backend.task_text_search(&wanted).unwrap();
+        assert_eq!(second.tasks[0].id, "FE-9");
+        assert_eq!(second.tasks[0].snippet, "ждём решение владельца");
+        assert!(second.cursor.is_none());
+        let calls: Vec<_> = server
+            .requests()
+            .into_iter()
+            .map(|call| call.path)
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "/api/v1/registry/items?limit=100",
+                "/api/v1/registry/items?cursor=page%2F2&limit=100",
+                "/api/v1/registry/items?cursor=page%2F2&limit=50",
+                "/api/v1/registry/items/FE-9"
+            ]
+        );
+    }
+
+    #[test]
+    fn task_text_search_uses_crypto_outcomes_and_preserves_literal_markers() {
+        let server = FakeServer::start_routed_with_capabilities(&[]);
+        let key = WorkspaceKey::from_entropy([83; 32]);
+        let marker = key
+            .encrypt("text-search-test", "body", "[cannot decrypt]")
+            .unwrap();
+        let wrong = WorkspaceKey::from_entropy([84; 32])
+            .encrypt("text-search-test", "body", "[cannot decrypt]")
+            .unwrap();
+        let incomplete = format!("lyenc1.{}.AA", key.key_id());
+        let mut required = json!({"title":incomplete});
+        assert_eq!(
+            crate::crypto::open_task_search_content(
+                &mut required,
+                Some("text-search-test"),
+                Some(&key),
+                true,
+                true,
+            )
+            .unwrap_err()
+            .code(),
+            Some("task_search_content_unavailable")
+        );
+        let items = [
+            json!({"id":"FE-1", "status":"ready", "title":"[locked]", "body":marker}),
+            json!({"id":"FE-2", "status":"ready", "title":incomplete, "body":"[cannot decrypt]"}),
+            json!({"id":"D-3", "status":"ready", "title":"Title", "body":wrong}),
+        ];
+        for _ in 0..3 {
+            server.enqueue(
+                crate::ENCRYPTION_PATH,
+                Reply::json(
+                    404,
+                    json!({"error":{"code":"not_found","message":"not found"}}),
+                ),
+            );
+            server.enqueue(
+                ITEMS,
+                Reply::json(200, json!({"items":items, "cursor":null})),
+            );
+        }
+        let backend = CloudBackend::new(
+            Client::new(&server.url(), "test-key".into())
+                .unwrap()
+                .with_content_encryption("text-search-test", Some(key), false),
+            "agent",
+        );
+        let mut wanted = phrase("cannot decrypt");
+        wanted.prefix = Some("FE-".into());
+        let page = backend.task_text_search(&wanted).unwrap();
+        assert_eq!(page.tasks.len(), 2);
+        assert!(
+            page.tasks
+                .iter()
+                .all(|hit| hit.snippet == "[cannot decrypt]")
+        );
+        wanted.q = incomplete;
+        assert_eq!(
+            backend.task_text_search(&wanted).unwrap().tasks[0].id,
+            "FE-2"
+        );
+        wanted.prefix = None;
+        assert_eq!(
+            backend.task_text_search(&wanted).unwrap_err().kind(),
+            "task_search_content_unavailable"
+        );
+    }
+
+    #[test]
+    fn task_text_search_distinguishes_required_envelopes_from_off_mode_literals() {
+        let _key_home = crate::test_support::KeyEnv::new();
+        let workspace = "41e43092-7437-48ab-8349-56cdc8cab586";
+        let key = WorkspaceKey::from_entropy([85; 32]);
+        key.store_for_workspace(workspace).unwrap();
+        let key_id = key.key_id();
+        let marker = format!("lyenc1.{key_id}.AA");
+        let historical = json!({"id":"FE-1", "status":"ready", "title":"решение владельца"});
+        let malformed = json!({"id":"FE-2", "status":"ready", "title":marker});
+        for mode in ["required", "off"] {
+            let server = FakeServer::start_routed_with_capabilities(&[]);
+            server.enqueue(
+                crate::ENCRYPTION_PATH,
+                Reply::json(
+                    200,
+                    json!({
+                        "workspace_id":workspace, "encryption":mode,
+                        "key_id":(mode == "required").then_some(&key_id)
+                    }),
+                ),
+            );
+            for _ in 0..2 {
+                if mode == "off" {
+                    server.enqueue(
+                        crate::ENCRYPTION_PATH,
+                        Reply::json(200, json!({"workspace_id":workspace, "encryption":"off"})),
+                    );
+                }
+                server.enqueue(
+                    ITEMS,
+                    Reply::json(200, json!({"items":[historical, malformed], "cursor":null})),
+                );
+            }
+            let client = Client::new(&server.url(), "test-key".into())
+                .unwrap()
+                .configure_content_encryption("agent")
+                .unwrap();
+            let backend = CloudBackend::new(client, "agent");
+            let mut wanted = phrase("решение владельца");
+            wanted.prefix = Some("FE-1".into());
+            assert_eq!(
+                backend.task_text_search(&wanted).unwrap().tasks[0].id,
+                "FE-1"
+            );
+
+            wanted.prefix = None;
+            if mode == "required" {
+                assert_eq!(
+                    backend.task_text_search(&wanted).unwrap_err().kind(),
+                    "task_search_content_unavailable"
+                );
+            } else {
+                wanted.q = marker.clone();
+                assert_eq!(
+                    backend.task_text_search(&wanted).unwrap().tasks[0].id,
+                    "FE-2"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn task_text_search_rejects_a_required_envelope_with_a_server_valid_key_id() {
+        let server = FakeServer::start_routed_with_capabilities(&[]);
+        let workspace = "3f447090-8535-405d-b551-ae105890eb68";
+        server.enqueue(
+            crate::ENCRYPTION_PATH,
+            Reply::json(
+                200,
+                json!({
+                    "workspace_id":workspace, "encryption":"required", "key_id":"server_key-2026"
+                }),
+            ),
+        );
+        server.enqueue(
+            ITEMS,
+            Reply::json(
+                200,
+                json!({"items":[{
+                    "id":"FE-1", "status":"ready", "title":"lyenc1.server_key-2026.AA",
+                    "body":"решение владельца"
+                }]}),
+            ),
+        );
+        let client = Client::new(&server.url(), "test-key".into())
+            .unwrap()
+            .configure_content_encryption("agent")
+            .unwrap();
+        let backend = CloudBackend::new(client, "agent");
+        assert_eq!(
+            backend
+                .task_text_search(&phrase("решение владельца"))
+                .unwrap_err()
+                .kind(),
+            "task_search_content_unavailable"
+        );
+    }
+
+    #[test]
+    fn task_text_search_adapts_across_adjacent_large_imports_and_recovers() {
+        let server = FakeServer::start_routed_with_capabilities(&[]);
+        let imported = json!({
+            "id":"FE-1", "status":"ready", "title":"Imported", "version":1,
+            "acceptance":"Ждём решение владельца", "updated_at":"2026-11-29T00:00:01Z",
+            "legacy_raw":"x".repeat(16 * 1024 * 1024)
+        });
+        // Some servers reject oversized pages before sending them; the separate page
+        // retry test covers a large 200 response. Down to one item, the DTO must fit.
+        for _ in 0..6 {
+            server.enqueue(
+                ITEMS,
+                Reply::json(
+                    413,
+                    json!({"error":{"code":"too_large","message":"page too large"}}),
+                ),
+            );
+        }
+        let mut next_import = imported.clone();
+        next_import["id"] = json!("D-2");
+        // After the first large page, only a one-record read is safe at the next cursor.
+        server.enqueue(
+            ITEMS,
+            Reply::json(200, json!({"items":[&imported], "cursor":"after-import"})),
+        );
+        server.enqueue(
+            ITEMS,
+            Reply::json(
+                200,
+                json!({"items":[next_import], "cursor":"after-second-import"}),
+            ),
+        );
+        server.enqueue(
+            ITEMS,
+            Reply::json(
+                200,
+                json!({"items":[{
+                    "id":"FE-2", "status":"ready", "title":"решение владельца", "version":1,
+                    "updated_at":"2026-11-29T00:00:02Z"
+                }], "cursor":"ordinary-page"}),
+            ),
+        );
+        let ordinary = json!({
+            "id":"FE-3", "status":"ready", "title":"обычная задача", "version":1
+        });
+        server.enqueue(
+            ITEMS,
+            Reply::json(200, json!({"items":[ordinary], "cursor":null})),
+        );
+        server.enqueue("/api/v1/registry/items/FE-1", Reply::json(200, imported));
+        let backend = CloudBackend::new(
+            Client::new(&server.url(), "test-key".into()).unwrap(),
+            "agent",
+        );
+        let mut wanted = phrase("решение владельца");
+        wanted.prefix = Some("FE-".into());
+        wanted.limit = 1;
+        let first = backend.task_text_search(&wanted).unwrap();
+        assert_eq!(first.tasks[0].id, "FE-2");
+        wanted.cursor = first.cursor;
+        let second = backend.task_text_search(&wanted).unwrap();
+        assert_eq!(second.tasks[0].id, "FE-1");
+        assert_eq!(second.tasks[0].snippet, "Ждём решение владельца");
+        assert!(second.cursor.is_none());
+        let calls: Vec<_> = server
+            .requests()
+            .into_iter()
+            .map(|call| call.path)
+            .collect();
+        assert_eq!(
+            &calls[6..],
+            [
+                "/api/v1/registry/items?limit=1",
+                "/api/v1/registry/items?cursor=after-import&limit=1",
+                "/api/v1/registry/items?cursor=after-second-import&limit=1",
+                "/api/v1/registry/items?cursor=ordinary-page&limit=100",
+                "/api/v1/registry/items/FE-1",
+            ]
+        );
+    }
+
+    #[test]
+    fn task_text_search_rebuilds_a_full_continuation_with_authorized_pages() {
+        let server = FakeServer::start_routed_with_capabilities(&[]);
+        let tasks: Vec<_> = (1..=402).rev().map(|n| json!({
+            "id":format!("FE-{n}"), "status":"ready", "title":"решение владельца", "version":1,
+            "updated_at":format!("2026-11-29T00:{:02}:{:02}Z", n / 60, n % 60)
+        })).collect();
+        // The top hit on the second page loses visibility after the first search.
+        for visible in [&tasks[..], &[&tasks[..200], &tasks[201..]].concat()] {
+            for (n, page) in visible.chunks(100).enumerate() {
+                let cursor = (n + 1 < visible.len().div_ceil(100)).then(|| (n + 1).to_string());
+                server.enqueue(
+                    ITEMS,
+                    Reply::json(200, json!({"items":page, "cursor":cursor})),
+                );
+            }
+        }
+        let backend = CloudBackend::new(
+            Client::new(&server.url(), "test-key".into()).unwrap(),
+            "agent",
+        );
+        let mut wanted = phrase("решение владельца");
+        wanted.limit = 200;
+        let first = backend.task_text_search(&wanted).unwrap();
+        assert_eq!(first.tasks.len(), 200);
+        wanted.cursor = first.cursor;
+        let second = backend.task_text_search(&wanted).unwrap();
+        assert_eq!(second.tasks.len(), 200);
+        assert_eq!(second.tasks[0].id, "FE-201");
+        assert_eq!(second.tasks[199].id, "FE-2");
+        assert!(second.cursor.is_some());
+        let calls = server.requests();
+        assert_eq!(calls.len(), 10);
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.path.starts_with(&format!("{ITEMS}?")))
+        );
+    }
+
+    #[test]
+    fn task_text_search_discards_a_snapshot_after_failed_reauthorization() {
+        let server = FakeServer::start_routed_with_capabilities(&[]);
+        let items = json!([
+            {"id":"FE-2", "status":"ready", "title":"решение владельца", "version":1},
+            {"id":"FE-1", "status":"ready", "title":"решение владельца", "version":1}
+        ]);
+        for _ in 0..2 {
+            server.enqueue(ITEMS, Reply::json(200, json!({"items":items})));
+        }
+        let item_route = "/api/v1/registry/items/FE-1";
+        server.enqueue(
+            item_route,
+            Reply::json(
+                403,
+                json!({
+                    "error":{"code":"forbidden", "message":"forbidden"}
+                }),
+            ),
+        );
+        let backend = CloudBackend::new(
+            Client::new(&server.url(), "test-key".into()).unwrap(),
+            "agent",
+        );
+        let mut wanted = phrase("решение владельца");
+        wanted.limit = 1;
+        wanted.cursor = backend.task_text_search(&wanted).unwrap().cursor;
+        assert!(backend.task_text_search(&wanted).is_err());
+        let retried = backend.task_text_search(&wanted).unwrap();
+        assert_eq!(retried.tasks[0].id, "FE-1");
+        let calls: Vec<_> = server
+            .requests()
+            .into_iter()
+            .map(|call| call.path)
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "/api/v1/registry/items?limit=100",
+                item_route,
+                "/api/v1/registry/items?limit=100"
+            ]
+        );
+    }
+
+    #[test]
+    fn task_text_search_ready_page_survives_an_oversized_next_record() {
+        let first: Vec<_> = (1..=100)
+            .map(|n| {
+                json!({
+                    "id":format!("D-{n}"), "status":"ready", "title":"Ready"
+                })
+            })
+            .collect();
+        let next = json!({
+            "id":"D-101", "status":"ready", "title":"Imported",
+            "legacy_raw":"x".repeat(16 * 1024 * 1024)
+        });
+        let mut all = first.clone();
+        all.push(next);
+        let server = FakeServer::start_routed_with_capabilities(&[]);
+        const PAGE: &str = "/api/v1/registry/ready?area=general&limit=100";
+        server.enqueue(
+            "/api/v1/registry/ready?area=general&limit=101",
+            Reply::json(200, json!(all)),
+        );
+        server.enqueue(PAGE, Reply::json(200, json!(first)));
+        let backend = CloudBackend::new(
+            Client::new(&server.url(), "test-key".into()).unwrap(),
+            "agent",
+        );
+        let (tasks, has_more) = backend.ready_task_page(Some("general"), 100).unwrap();
+        assert_eq!(tasks.len(), 100);
+        assert!(tasks.iter().all(|task| task.title == "Ready"));
+        assert!(has_more);
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .map(|call| call.path.as_str())
+                .collect::<Vec<_>>(),
+            [PAGE]
+        );
+    }
+
+    #[test]
+    fn task_text_search_on_a_legacy_server_and_ready_list_page_limit() {
+        let server = FakeServer::start_routed_with_capabilities(&[]);
+        server.enqueue(
+            "/api/v1/registry/items",
+            Reply::json(
+                200,
+                json!({
+                    "items": [
+                {"id":"D-01","status":"blocked","title":"Другая задача"},
+                {"id":"D-2","status":"blocked","title":"Задача заблокирована"}
+                    ],
+                    "cursor": null,
+                }),
+            ),
+        );
+        let backend = CloudBackend::new(
+            Client::new(&server.url(), "test-key".into()).unwrap(),
+            "agent",
+        );
+        let mut wanted = phrase("blocked");
+        wanted.prefix = Some("d-0".into());
+        let page = backend.task_text_search(&wanted).unwrap();
+        assert_eq!(page.tasks.len(), 1);
+        assert_eq!(page.tasks[0].snippet, "blocked");
+        assert_eq!(page.tasks[0].status, "open");
+        for (count, expected) in [(100, true), (99, false)] {
+            let rows: Vec<_> = (1..=count)
+                .map(|n| {
+                    json!({
+                        "id":format!("D-{n}"),"status":"ready","title":"Ready"
+                    })
+                })
+                .collect();
+            server.enqueue("/api/v1/registry/ready", Reply::json(200, json!(rows)));
+            let (tasks, has_more) = backend.ready_task_page(Some("general"), 100).unwrap();
+            assert_eq!(tasks.len(), count);
+            assert_eq!(has_more, expected);
+        }
+        let calls: Vec<_> = server
+            .requests()
+            .into_iter()
+            .map(|call| call.path)
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "/api/v1/registry/items?limit=100",
+                "/api/v1/registry/ready?area=general&limit=100",
+                "/api/v1/registry/ready?area=general&limit=100"
+            ]
+        );
     }
     #[test]
     fn bad_queries_do_not_call_transport() {

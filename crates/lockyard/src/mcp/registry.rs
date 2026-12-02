@@ -128,8 +128,16 @@ impl ToolRegistry {
             ),
             tool_def(
                 "tasks",
-                "Compact registry workflow: list, show, claim, submit, accept, reject, block, unblock, or cancel tasks.",
-                json!({"action": text, "id": task_identifier, "area": text, "prefix": text, "evidence": text, "reason": text, "note": text, "status": text, "ttl": {"type":"integer","description":"Lease in integer minutes (1-240) for the claim action."}}),
+                "List ready tasks, search by phrase, show, claim, submit, accept, reject, block, unblock, or cancel.",
+                json!({
+                    "action": text, "id": task_identifier, "area": text, "prefix": text,
+                    "evidence": text, "reason": text, "note": text, "status": text,
+                    "priority": text, "author": text,
+                    "q": {"type":"string","description":"Required phrase for search."},
+                    "limit": {"type":"integer","minimum":1,"maximum":200,"description":"Search page size (default 50). List allows up to 100 and returns has_more. A full cloud list sets has_more_is_estimate to indicate possible continuation."},
+                    "cursor": {"type":"string","description":"Next search page cursor from the previous response."},
+                    "ttl": {"type":"integer","description":"Lease in integer minutes (1-240) for the claim action."}
+                }),
                 &["action"],
             ),
             tool_def(

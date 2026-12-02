@@ -410,7 +410,20 @@ fn call_tool(
             let failed = (name == "workflow_run" && result["ok"] != true)
                 || result.get("ok") == Some(&Value::Bool(false))
                 || result.pointer("/reply/ok") == Some(&Value::Bool(false));
-            let mut response = tool_result(result.to_string(), failed);
+            let mut response =
+                if name == "tasks" && args.get("action").and_then(Value::as_str) == Some("list") {
+                    let mut response = tool_result(result["tasks"].to_string(), failed);
+                    let mut continuation = json!({"has_more": result["has_more"]});
+                    if result["has_more_is_estimate"] == true {
+                        continuation["has_more_is_estimate"] = json!(true);
+                    }
+                    response["content"].as_array_mut().unwrap().push(json!({
+                        "type": "text", "text": continuation.to_string(),
+                    }));
+                    response
+                } else {
+                    tool_result(result.to_string(), failed)
+                };
             response["structuredContent"] = match name {
                 "area_list" => wrap_area_list_structured(result),
                 "task_list" => wrap_task_list_structured(result),

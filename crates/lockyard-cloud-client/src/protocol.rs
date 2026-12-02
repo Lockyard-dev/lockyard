@@ -1813,7 +1813,48 @@ impl Client {
                     if event_page {
                         self.decode_json_events(&mut value, &encryption)?;
                     }
-                    if !event_page
+                    if call.strict_task_search_read {
+                        // A short server-shaped value can be an off-mode literal or a
+                        // malformed envelope written after the agent last saw `off`.
+                        // Read policy after the DTO so a completed off -> required switch
+                        // that admitted this value is visible to the policy check.
+                        let required = if !encryption_enabled
+                            && crate::crypto::task_search_has_short_envelope(&value)
+                        {
+                            let mut policy =
+                                Call::get(&call.session, crate::ENCRYPTION_PATH.into());
+                            policy.deadline_ms = remaining().map(|left| left.as_millis() as u64);
+                            policy.cancellation = call.cancellation.clone();
+                            match self.call_negotiated(&policy) {
+                                Ok(value) => {
+                                    let setting: crate::WorkspaceEncryption =
+                                        serde_json::from_value(value).map_err(|error| {
+                                            ClientError::Decode(error.to_string())
+                                        })?;
+                                    if workspace
+                                        .is_some_and(|workspace| workspace != setting.workspace_id)
+                                    {
+                                        return Err(ClientError::Invalid(
+                                            "workspace changed while reading task search content"
+                                                .into(),
+                                        ));
+                                    }
+                                    self.validate_encryption_setting(&setting)?
+                                }
+                                Err(ClientError::NotFound(_)) => false,
+                                Err(error) => return Err(error),
+                            }
+                        } else {
+                            encryption_enabled
+                        };
+                        crate::crypto::open_task_search_content(
+                            &mut value,
+                            workspace,
+                            content_key,
+                            required,
+                            self.expected_e2ee_workspace.is_some(),
+                        )?;
+                    } else if !event_page
                         && let Some(workspace) = workspace
                         && let Err(message) = crate::crypto::transform_fields_policy(
                             &mut value,

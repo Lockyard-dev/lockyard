@@ -1136,7 +1136,9 @@ fn coordination_workflows(w: &World) {
     let (parent_id, child_id) = (w.id(&parent), w.id(&child));
     let raw_parent = w.registry_id(&parent);
     let raw_child = w.registry_id(&child);
-    let found = w.ly(&one, &["task", "search", &title]).ok();
+    let found = w
+        .ly(&one, &["task", "search", &raw_parent, "--metadata"])
+        .ok();
     let item = found["items"]
         .as_array()
         .unwrap()
@@ -1145,6 +1147,16 @@ fn coordination_workflows(w: &World) {
         .unwrap();
     assert_eq!(item["acceptance"], acceptance);
     let version = item["version"].to_string();
+    let matches = w.ly(&one, &["task", "search", &title]).ok();
+    let hit = matches["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["id"] == raw_parent)
+        .unwrap();
+    assert_eq!(hit["title"], title);
+    assert_eq!(hit["snippet"], title);
+    assert!(matches.get("cursor").is_some());
     w.ly(
         &one,
         &[

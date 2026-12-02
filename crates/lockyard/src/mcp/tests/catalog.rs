@@ -370,7 +370,7 @@ fn task_add_schema_lists_every_p0_category_in_description_and_enum() {
         let dir = project();
         let result = call(&dir, "agent", "tasks", json!({}));
         assert_eq!(result["isError"], true);
-        assert!(text(&result).contains("list, show, claim, submit"));
+        assert!(text(&result).contains("list, search, show, claim, submit"));
     }
 
     #[test]

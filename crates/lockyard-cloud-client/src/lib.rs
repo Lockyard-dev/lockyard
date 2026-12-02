@@ -15,6 +15,7 @@ pub mod sse;
 
 pub mod protocol;
 mod registry;
+pub use registry::TaskSearchCache;
 mod repository;
 pub mod revocations;
 mod signed_results;
@@ -371,6 +372,9 @@ pub struct Call {
     /// deliberately absent from RPC/HTTP serialization, including with older agents and CLIs.
     #[serde(skip)]
     pub cancellation: Option<Cancellation>,
+    /// Process-local registry search reads report inaccessible searchable content as an error.
+    #[serde(skip)]
+    pub strict_task_search_read: bool,
 }
 
 /// Cancellation of process-local read work. Clones refer to the same generation; separate
@@ -548,6 +552,24 @@ pub trait Transport: Send + Sync {
         Ok(false)
     }
 
+    /// Whether this transport can try server-side search. The caller still checks the
+    /// authenticated metadata response before sending the phrase.
+    fn registry_task_search(&self, _session: &str) -> Result<bool, ClientError> {
+        Ok(false)
+    }
+
+    fn delegated_task_search(
+        &self,
+        _session: &str,
+        _query: &lockyard_core::task_search::TaskSearch,
+    ) -> Option<lockyard_core::Result<lockyard_core::task_search::TaskSearchPage>> {
+        None
+    }
+
+    fn task_search_cache(&self) -> Option<&TaskSearchCache> {
+        None
+    }
+
     /// Whether negotiated capabilities include per-reader open inbox (`mail_open_v1`).
     /// Existing, unexpired negotiation / header observation only — must not initiate discovery.
     fn mail_open_v1(&self, _session: &str) -> Result<bool, ClientError> {
@@ -701,6 +723,19 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
     fn registry_auto_area(&self, session: &str) -> Result<bool, ClientError> {
         (**self).registry_auto_area(session)
     }
+    fn registry_task_search(&self, session: &str) -> Result<bool, ClientError> {
+        (**self).registry_task_search(session)
+    }
+    fn delegated_task_search(
+        &self,
+        session: &str,
+        query: &lockyard_core::task_search::TaskSearch,
+    ) -> Option<lockyard_core::Result<lockyard_core::task_search::TaskSearchPage>> {
+        (**self).delegated_task_search(session, query)
+    }
+    fn task_search_cache(&self) -> Option<&TaskSearchCache> {
+        (**self).task_search_cache()
+    }
     fn mail_open_v1(&self, session: &str) -> Result<bool, ClientError> {
         (**self).mail_open_v1(session)
     }
@@ -793,6 +828,7 @@ pub struct Client {
     server_clock: std::sync::Mutex<Option<(i64, Instant)>>,
     trusted_replica: ReplicaResolver,
     http_workers: HttpWorkers,
+    task_search_cache: TaskSearchCache,
 }
 
 /// Optional process-wide admission for this client's HTTP pool. The permit covers reading the
@@ -1085,6 +1121,7 @@ impl Client {
             catalog_cache_root: None,
             server_clock: std::sync::Mutex::new(None),
             trusted_replica: Box::new(|_, _| None),
+            task_search_cache: TaskSearchCache::default(),
             http_workers: HttpWorkers {
                 limit: usize::MAX,
                 active: Mutex::new(ActiveHttpWorkers::default()),
@@ -1591,7 +1628,13 @@ impl Client {
                         setting.encryption == "required"
                     });
                 let mut value =
-                    decode_for_call(response, call, required_catalog).map_err(Failure::Retry)?;
+                    decode_for_call(response, call, required_catalog).map_err(|error| {
+                        if error.code() == Some(registry::PAGE_TOO_LARGE) {
+                            Failure::Final(error)
+                        } else {
+                            Failure::Retry(error)
+                        }
+                    })?;
                 call.check_cancelled().map_err(Failure::Final)?;
                 // Only the latest successful response confirms support. Discovery may
                 // advertise it in its body alone; ordinary responses must confirm it in
@@ -1911,6 +1954,25 @@ impl Transport for Client {
         self.negotiated_protocol(session)?;
         Ok(self.registry_auto_area_observed.load(Ordering::Relaxed))
     }
+    fn registry_task_search(&self, session: &str) -> Result<bool, ClientError> {
+        if self.expected_e2ee_workspace.is_some()
+            || self.encryption_enabled
+            || self.content_key.is_some()
+            || self
+                .live_encryption_setting()
+                .is_some_and(|setting| setting.encryption != "off")
+            || self.resolved_content_key()?.is_some()
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .negotiated_protocol(session)?
+            .capabilities
+            .contains(registry::TASK_SEARCH_CAPABILITY))
+    }
+    fn task_search_cache(&self) -> Option<&TaskSearchCache> {
+        Some(&self.task_search_cache)
+    }
     fn mail_open_v1(&self, _session: &str) -> Result<bool, ClientError> {
         // Hot path (status / renew / msg open): never start discovery or block on its lock.
         Ok(self.cached_mail_open_v1(Instant::now(), None))
@@ -2145,6 +2207,9 @@ fn decode_for_call(
     call: &Call,
     required_catalog: bool,
 ) -> Result<Value, ClientError> {
+    if call.strict_task_search_read {
+        return registry::decode_task_search_read(response, call);
+    }
     let lines = response
         .content_type()
         .eq_ignore_ascii_case("application/x-ndjson");

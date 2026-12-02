@@ -1570,6 +1570,192 @@ fn survey_0013_task_json_round_trips_control_characters_and_title_search() {
 }
 
 #[test]
+fn task_text_search_cli_preserves_unicode_in_the_snippet_and_resumes() {
+    let dir = project();
+    let body = format!("{} ЗЕЛЁНЫЙ ЁЖ {}", "ф".repeat(150), "ж".repeat(150));
+    ok(dir.path(), "a", &["task", "add", "First", "--body", &body]);
+    ok(dir.path(), "a", &["task", "add", "Зелёный ёж"]);
+    let mut params = vec![
+        "task",
+        "search",
+        "зеленый еж",
+        "--status",
+        "open",
+        "--prefix",
+        "d-",
+        "--limit",
+        "1",
+        "--json",
+    ];
+    let first: Value = serde_json::from_str(&ok(dir.path(), "a", &params)).unwrap();
+    assert_eq!(first["tasks"][0]["title"], "Зелёный ёж");
+    params.extend(["--cursor", first["cursor"].as_str().unwrap()]);
+    let next: Value = serde_json::from_str(&ok(dir.path(), "a", &params)).unwrap();
+    assert_eq!(next["tasks"][0]["id"], "D-1");
+    let snippet = next["tasks"][0]["snippet"].as_str().unwrap();
+    assert_eq!(snippet.chars().count(), 200);
+    assert!(snippet.contains("ЗЕЛЁНЫЙ ЁЖ"), "{snippet}");
+    assert!(next["cursor"].is_null());
+    let literal = ok(
+        dir.path(),
+        "a",
+        &["task", "search", "еж\" OR \"first", "--json"],
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&literal).unwrap()["tasks"],
+        json!([])
+    );
+}
+
+#[test]
+fn task_text_search_cli_keeps_accents_significant() {
+    let dir = project();
+    ok(dir.path(), "a", &["task", "add", "Un café noir"]);
+    for (query, expected) in [("bistro cafe", 0), ("cafe noir", 0), ("CAFÉ NOIR", 1)] {
+        let output = ok(dir.path(), "a", &["task", "search", query, "--json"]);
+        let page: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(page["tasks"].as_array().unwrap().len(), expected, "{query}");
+    }
+}
+
+#[test]
+fn task_text_search_mcp_cloud_list_labels_possible_continuation() {
+    use lockyard_cloud_client::fake::{FakeServer, Reply};
+    let server = FakeServer::start_routed_with_capabilities(&[]);
+    let url = server.url();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".lockyard")).unwrap();
+    std::fs::write(
+        dir.path().join(".lockyard/config.toml"),
+        format!("mode = 'cloud'\nurl = '{url}'\nworkspace = 'team'\n"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        server.enqueue(
+            "/api/v1/workspace/encryption",
+            Reply::json(
+                200,
+                json!({
+                    "encryption":"off", "workspace_id":"00000000-0000-0000-0000-000000000001"
+                }),
+            ),
+        );
+    }
+    server.enqueue(
+        "/api/v1/presence",
+        Reply::json(200, json!({"sessions":[{"session":"alice"}]})),
+    );
+    server.enqueue(
+        "/api/v1/registry/ready?limit=1",
+        Reply::json(
+            200,
+            json!([
+                {"id":"FE-1", "status":"ready", "title":"Only ready task"}
+            ]),
+        ),
+    );
+    let input = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+        "name":"tasks", "arguments":{"action":"list", "limit":1}
+    }});
+    let result = mcp_with(
+        dir.path(),
+        "alice",
+        &["--tools", "compact"],
+        &[
+            ("LOCKYARD_TOKEN", "test-token"),
+            ("LOCKYARD_URL", &url),
+            ("XDG_RUNTIME_DIR", dir.path().to_str().unwrap()),
+        ],
+        &format!("{input}\n"),
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let result = &response["result"];
+    assert_eq!(result["isError"], false, "{response}");
+    assert_eq!(result["structuredContent"]["has_more"], true);
+    assert_eq!(result["structuredContent"]["has_more_is_estimate"], true);
+    let continuation: Value =
+        serde_json::from_str(result["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        continuation,
+        json!({"has_more":true,"has_more_is_estimate":true})
+    );
+}
+
+#[test]
+fn task_text_search_cli_can_still_search_raw_registry_metadata() {
+    use lockyard_cloud_client::fake::{FakeServer, Reply};
+    let server = FakeServer::start_routed_with_capabilities(&["registry_task_search_v1"]);
+    let url = server.url();
+    for _ in 0..2 {
+        server.enqueue("/api/v1/workspace/encryption", Reply::json(200, json!({
+            "encryption":"off", "key_id":null, "workspace_id":"00000000-0000-0000-0000-000000000001"
+        })));
+    }
+    let item = json!({"id":"FE-1", "status":"blocked", "title":"Title",
+        "links":[{"kind":"blocks","to_item_id":"FE-9"}]});
+    server.enqueue(
+        "/api/v1/registry/items",
+        Reply::json(200, json!({"items":[item],"cursor":"raw/next"})),
+    );
+    server.enqueue(
+        "/api/v1/registry/items",
+        Reply::json(200, json!({"items":[item],"cursor":null})),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".lockyard")).unwrap();
+    std::fs::write(
+        dir.path().join(".lockyard/config.toml"),
+        format!("mode = 'cloud'\nurl = '{url}'\nworkspace = 'team'\n"),
+    )
+    .unwrap();
+    for (id, cursor) in [("FE-1", None), ("FE-9", Some("raw/next"))] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lockyard"));
+        command
+            .args(["task", "search", id, "--metadata", "--json"])
+            .current_dir(dir.path())
+            .env("LOCKYARD_TOKEN", "test-token")
+            .env("LOCKYARD_URL", &url)
+            .env("LOCKYARD_AGENT", "alice")
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("XDG_CONFIG_HOME", dir.path().join("config"));
+        if let Some(cursor) = cursor {
+            command.args(["--cursor", cursor]);
+        }
+        let result = command.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(result["items"][0], item);
+        assert_eq!(
+            result["cursor"].as_str(),
+            cursor.is_none().then_some("raw/next")
+        );
+    }
+    let calls: Vec<_> = server
+        .requests()
+        .into_iter()
+        .map(|call| call.path)
+        .filter(|path| path.starts_with("/api/v1/registry/items"))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "/api/v1/registry/items?limit=50&q=FE-1",
+            "/api/v1/registry/items?cursor=raw%2Fnext&limit=50&q=FE-9"
+        ]
+    );
+}
+
+#[test]
 fn survey_0015_claims_are_workspace_relative_and_ttl_uses_minutes() {
     let dir = project();
     let nested = dir.path().join("meta");

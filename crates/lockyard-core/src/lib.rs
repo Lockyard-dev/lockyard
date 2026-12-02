@@ -24,6 +24,7 @@ pub mod repository;
 pub mod session_key;
 mod store;
 pub mod task_id;
+pub mod task_search;
 pub mod tasks;
 pub mod watch;
 #[cfg(windows)]

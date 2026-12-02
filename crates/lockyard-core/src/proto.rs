@@ -54,6 +54,15 @@ pub fn rfc3339(millis: i64) -> String {
 
 /// Reads RFC 3339 text as milliseconds since the epoch.
 pub fn parse_rfc3339(text: &str) -> Option<i64> {
+    parse_rfc3339_fraction(text, 3)
+}
+
+/// Reads RFC 3339 text as 100ns ticks since the Unix epoch.
+pub fn parse_rfc3339_ticks(text: &str) -> Option<i64> {
+    parse_rfc3339_fraction(text, 7)
+}
+
+fn parse_rfc3339_fraction(text: &str, precision: usize) -> Option<i64> {
     let digits = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
     let bytes = text.as_bytes();
     if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') || bytes.get(13) != Some(&b':') {
@@ -64,8 +73,11 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     let tail = text.get(19..)?;
     let zone_at = tail.find(['Z', 'z', '+', '-'])?;
     let (fraction, zone) = tail.split_at(zone_at);
-    let millis = match fraction.strip_prefix('.') {
-        Some(found) => format!("{found:0<3}").get(..3)?.parse::<i64>().ok()?,
+    let fraction = match fraction.strip_prefix('.') {
+        Some(found) => format!("{found:0<precision$}")
+            .get(..precision)?
+            .parse::<i64>()
+            .ok()?,
         None => 0,
     };
     let offset = match zone.as_bytes().first()? {
@@ -76,7 +88,7 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
             if *sign == b'-' { -minutes } else { minutes }
         }
     };
-    Some((days * 86_400 + seconds - offset * 60) * 1000 + millis)
+    Some((days * 86_400 + seconds - offset * 60) * 10_i64.pow(precision as u32) + fraction)
 }
 
 /// A moment as the server spells it. Local mode uses milliseconds since the epoch, and the protocol

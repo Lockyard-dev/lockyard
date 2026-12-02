@@ -184,7 +184,7 @@ impl FakeServer {
             .insert(session.into(), format!("Bearer {token}"));
     }
 
-    /// Queue a response for a route independently of concurrent upkeep requests.
+    /// Queue a response for a path, with or without the query string.
     pub fn enqueue(&self, route: &str, reply: Reply) {
         if route == "/api/v1/events" {
             ingest_mail(&mut self.mailboxes.lock().unwrap(), &reply.body);
@@ -620,6 +620,8 @@ fn answer(
                 .is_some_and(|q| !q.is_empty())
         {
             format!("{route}#sse")
+        } else if routes.get(&path).is_some_and(|q| !q.is_empty()) {
+            path.clone()
         } else {
             route.to_string()
         };

@@ -72,6 +72,11 @@ pub enum Request {
         repository: Option<String>,
         deadline_ms: u64,
     },
+    /// Search the authorized registry copy on the local daemon.
+    TaskSearch {
+        session: String,
+        query: lockyard_core::task_search::TaskSearch,
+    },
     /// Reserve mail for showing. It is marked later, through a `Call` to `inbox/seen`.
     TakeMail {
         session: String,
@@ -188,6 +193,8 @@ pub struct AgentStatus {
     /// This daemon supports the bounded aggregate status request.
     #[serde(default)]
     pub status_read_v1: bool,
+    #[serde(default)]
+    pub task_search_v1: bool,
     /// Advisory only: abandoned in-flight HTTP still owns aggregate slots. A credentialed
     /// status caller can preserve its direct-read allocation instead of waiting behind it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

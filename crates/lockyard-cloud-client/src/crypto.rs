@@ -9,9 +9,128 @@ use std::collections::{BTreeMap, HashSet};
 const LABEL: &[u8] = b"lockyard-cloud-key-id-v1";
 const WORDS: &str = include_str!("english.txt");
 const PREFIX: &str = "lyenc1.";
+
 const SESSION_META: &str = "$lockyard_session_v1";
 const MAIL_CONTENT: &str = "$lockyard_mail_v1:";
 const MAIL_SENDER: &str = "lyml1.";
+pub(crate) const TASK_SEARCH_UNREADABLE: &str = "_lockyard_task_search_unreadable";
+// 12 nonce bytes and 16 tag bytes, encoded with unpadded base64url.
+const MIN_ENVELOPE_PAYLOAD_LEN: usize = 38;
+
+pub(crate) fn task_search_unreadable() -> crate::ClientError {
+    crate::protocol::local(
+        "task_search_content_unavailable",
+        "task search cannot read encrypted task fields; verify the local workspace key with `lockyard cloud key`",
+    )
+}
+
+fn task_search_envelope_payload(text: &str) -> Option<&str> {
+    // Match the wire shape accepted by the server. WorkspaceKey::decrypt still
+    // authenticates the envelope and requires the exact local key ID.
+    let (id, payload) = text.strip_prefix(PREFIX)?.split_once('.')?;
+    let is_base64url = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
+    (id.len() <= 64 && is_base64url(id) && payload.len() % 4 != 1 && is_base64url(payload))
+        .then_some(payload)
+}
+
+pub(crate) fn task_search_has_short_envelope(response: &Value) -> bool {
+    let items = response["items"]
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(response), Vec::as_slice);
+    items.iter().any(|item| {
+        ["title", "body", "acceptance"]
+            .into_iter()
+            .map(|field| &item[field])
+            .chain(
+                item["evidence"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|entry| &entry["value"]),
+            )
+            .filter_map(Value::as_str)
+            .filter_map(task_search_envelope_payload)
+            .any(|payload| payload.len() < MIN_ENVELOPE_PAYLOAD_LEN)
+    })
+}
+
+pub(crate) fn open_task_search_content(
+    response: &mut Value,
+    workspace: Option<&str>,
+    key: Option<&WorkspaceKey>,
+    encryption_required: bool,
+    forced_encryption: bool,
+) -> Result<(), crate::ClientError> {
+    let open = |field: &mut Value,
+                name: &str,
+                alternate: Option<&str>|
+     -> Result<(), crate::ClientError> {
+        let Some(text) = field.as_str().filter(|text| !text.is_empty()) else {
+            return Ok(());
+        };
+        // Required cloud mode can contain pre-encryption plaintext and envelopes
+        // whose payload passed the server's shape check but cannot be opened.
+        let envelope = task_search_envelope_payload(text).is_some_and(|payload| {
+            encryption_required || payload.len() >= MIN_ENVELOPE_PAYLOAD_LEN
+        });
+        if envelope {
+            let plain = key
+                .zip(workspace)
+                .ok_or_else(task_search_unreadable)
+                .and_then(|(key, workspace)| {
+                    decrypt_compatible(key, workspace, name, alternate, text)
+                        .map_err(|_| task_search_unreadable())
+                })?;
+            *field = Value::String(plain);
+        } else if forced_encryption {
+            return Err(task_search_unreadable());
+        }
+        Ok(())
+    };
+    let open_item = |item: &mut Value| -> Result<(), crate::ClientError> {
+        for name in ["title", "body", "acceptance"] {
+            if let Some(field) = item.get_mut(name) {
+                open(field, name, None)?;
+            }
+        }
+        if let Some(evidence) = item.get_mut("evidence").and_then(Value::as_array_mut) {
+            for entry in evidence {
+                let owner_decision = entry["kind"] == "decision"
+                    && matches!(
+                        entry["source"].as_str(),
+                        Some("direct_owner" | "relayed_owner")
+                    );
+                if let Some(value) = entry.get_mut("value") {
+                    if owner_decision {
+                        open(value, "owner_word", Some("value"))?;
+                    } else {
+                        open(value, "value", None)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Some(items) = response.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            let unreadable = open_item(item).is_err();
+            if let Some(item) = item.as_object_mut() {
+                item.remove(TASK_SEARCH_UNREADABLE);
+                if unreadable {
+                    item.insert(TASK_SEARCH_UNREADABLE.into(), Value::Bool(true));
+                }
+            }
+        }
+        Ok(())
+    } else {
+        open_item(response)
+    }
+}
 const MAIL_SENDER_WIRE_LIMIT: usize = 256;
 
 #[derive(Deserialize)]

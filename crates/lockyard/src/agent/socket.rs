@@ -29,6 +29,7 @@ pub struct AgentSocket {
     workspace: String,
     timeout: Duration,
     prepare_task_create_v1: bool,
+    task_search: Option<(String, bool)>,
     hook_mail_state_dir: Option<PathBuf>,
     fallback_session: Option<(String, String)>,
     credential: Option<CallerCredential>,
@@ -149,6 +150,7 @@ impl AgentSocket {
             workspace: workspace.to_string(),
             timeout,
             prepare_task_create_v1: false,
+            task_search: None,
             hook_mail_state_dir: None,
             fallback_session: None,
             credential: None,
@@ -170,6 +172,7 @@ impl AgentSocket {
             workspace: workspace.to_string(),
             timeout,
             prepare_task_create_v1: false,
+            task_search: None,
             hook_mail_state_dir: None,
             fallback_session: None,
             credential: None,
@@ -194,6 +197,7 @@ impl AgentSocket {
             workspace: workspace.to_string(),
             timeout,
             prepare_task_create_v1: false,
+            task_search: None,
             hook_mail_state_dir: None,
             fallback_session: None,
             credential: credential.cloned(),
@@ -249,6 +253,7 @@ impl AgentSocket {
         }
         self.credential = credential.cloned();
         self.prepare_task_create_v1 = status.prepare_task_create_v1;
+        self.task_search = Some((url.into(), status.task_search_v1));
         self.hook_mail_state_dir = status.hook_mail_state_dir;
         (status.url.trim_end_matches('/') == url.trim_end_matches('/')
             && status.workspace == workspace)
@@ -268,6 +273,7 @@ impl AgentSocket {
             workspace: workspace.to_string(),
             timeout,
             prepare_task_create_v1: false,
+            task_search: None,
             hook_mail_state_dir: None,
             fallback_session: None,
             credential: None,
@@ -293,6 +299,7 @@ impl AgentSocket {
             workspace: String::new(),
             timeout,
             prepare_task_create_v1: false,
+            task_search: None,
             hook_mail_state_dir: None,
             fallback_session: None,
             credential: None,
@@ -607,6 +614,40 @@ impl Transport for AgentSocket {
             Err(error) => Err(error),
         }
     }
+    fn delegated_task_search(
+        &self,
+        session: &str,
+        query: &lockyard_core::task_search::TaskSearch,
+    ) -> Option<lockyard_core::Result<lockyard_core::task_search::TaskSearchPage>> {
+        use lockyard_core::{Backend, Error};
+        let (url, supported) = self.task_search.as_ref()?;
+        let direct = || -> lockyard_core::Result<_> {
+            let client = crate::open::direct_client_for_session(url, session)?
+                .configure_content_encryption(session)?;
+            lockyard_cloud_client::CloudBackend::new(client, session).task_text_search(query)
+        };
+        Some((|| {
+            if let Some(client) = self.fallback_client(session)? {
+                return lockyard_cloud_client::CloudBackend::new(client, session)
+                    .task_text_search(query);
+            }
+            if !supported {
+                return direct();
+            }
+            let reply = self.ask_for(&Request::TaskSearch {
+                session: session.into(),
+                query: query.clone(),
+            });
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(error) if self.remember_session_fallback(session, &error)? => return direct(),
+                Err(error) => return Err(error.into()),
+            };
+            serde_json::from_value(reply.value.unwrap_or(Value::Null)).map_err(|error| {
+                Error::Protocol(format!("invalid agent task search page: {error}"))
+            })
+        })())
+    }
     fn mail_open_v1(&self, _session: &str) -> Result<bool, ClientError> {
         // Already-cached negotiation on the agent (ping/status), never GET /api/v1/protocol.
         self.mail_open_v1_within(_session, self.timeout)
@@ -838,6 +879,7 @@ mod tests {
                     workspace: "team".into(),
                     timeout: Duration::from_secs(2),
                     prepare_task_create_v1: false,
+                    task_search: None,
                     hook_mail_state_dir: None,
                     fallback_session: None,
                     credential: None,
@@ -929,6 +971,7 @@ mod tests {
             workspace: "test".into(),
             timeout: Duration::from_secs(2),
             prepare_task_create_v1: false,
+            task_search: None,
             hook_mail_state_dir: None,
             fallback_session: None,
             credential: None,
@@ -1134,6 +1177,7 @@ mod tests {
             workspace: "team".into(),
             timeout: Duration::from_secs(1),
             prepare_task_create_v1: false,
+            task_search: None,
             hook_mail_state_dir: None,
             fallback_session: None,
             credential: None,

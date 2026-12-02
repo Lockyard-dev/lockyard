@@ -187,6 +187,16 @@ impl<T: Transport> CloudBackend<T> {
         self.transport.call(call)
     }
 
+    /// Let the local agent enforce one deadline and cancellation across all registry reads.
+    pub fn task_text_search_with_budget(
+        &self,
+        query: &lockyard_core::task_search::TaskSearch,
+        deadline: std::time::Instant,
+        cancellation: crate::Cancellation,
+    ) -> Result<lockyard_core::task_search::TaskSearchPage> {
+        crate::registry::task_text_search_with_budget(self, query, deadline, cancellation)
+    }
+
     /// Check the server's task identity before accepting a reconciliation ACK from IPC.
     pub fn confirm_task_create_ack(&self, call: &Call) -> std::result::Result<(), ClientError> {
         let key = call
@@ -820,7 +830,7 @@ fn guid_canon(value: &str) -> Option<String> {
     (hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_lowercase())
 }
 
-fn query(pairs: &[(&str, Option<String>)]) -> String {
+pub(crate) fn query(pairs: &[(&str, Option<String>)]) -> String {
     let mut text = String::new();
     for (name, value) in pairs {
         if let Some(value) = value {
@@ -1116,7 +1126,7 @@ fn item_paths(item: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
-fn task_status(status: &str) -> tasks::Status {
+pub(crate) fn task_status(status: &str) -> tasks::Status {
     match status {
         "active" => tasks::Status::Claimed,
         "review" => tasks::Status::Review,
@@ -1204,6 +1214,36 @@ pub(crate) fn task_from(item: &Value) -> Result<tasks::Task> {
     })
 }
 
+impl<T: Transport> CloudBackend<T> {
+    fn registry_ready_tasks(
+        &self,
+        area: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<tasks::Task>, bool)> {
+        let tail = query(&[
+            ("area", area.map(str::to_string)),
+            ("limit", Some(limit.to_string())),
+        ]);
+        let value = self.get(&self.session, format!("/api/v1/registry/ready{tail}"))?;
+        let rows: Vec<Value> = list(value, &["items", "tasks"])?;
+        // /ready has no continuation metadata. A full page may have more rows;
+        // fetching one extra full DTO can exceed the response budget.
+        let has_more = rows.len() >= limit;
+        let mut found: Vec<tasks::Task> = rows
+            .iter()
+            .take(limit)
+            .map(task_from)
+            .collect::<Result<_>>()?;
+        found.sort_by(|a, b| {
+            priority_rank(a.priority.as_deref())
+                .cmp(&priority_rank(b.priority.as_deref()))
+                .then_with(|| stage_rank(a.stage.as_deref()).cmp(&stage_rank(b.stage.as_deref())))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok((found, has_more))
+    }
+}
+
 impl<T: Transport> Backend for CloudBackend<T> {
     fn registry_auto_area(&self) -> Result<bool> {
         Ok(self.transport.registry_auto_area(&self.session)?)
@@ -1245,6 +1285,12 @@ impl<T: Transport> Backend for CloudBackend<T> {
 
     fn registry_search(&self, query: &Value) -> Result<Value> {
         crate::registry::search(self, query, false)
+    }
+    fn task_text_search(
+        &self,
+        query: &lockyard_core::task_search::TaskSearch,
+    ) -> Result<lockyard_core::task_search::TaskSearchPage> {
+        crate::registry::task_text_search(self, query)
     }
     fn registry_ready(&self, query: &Value) -> Result<Value> {
         crate::registry::search(self, query, true)
@@ -1973,20 +2019,15 @@ impl<T: Transport> Backend for CloudBackend<T> {
     }
 
     fn ready_tasks(&self, area: Option<&str>) -> Result<Vec<tasks::Task>> {
-        let tail = query(&[
-            ("area", area.map(str::to_string)),
-            ("limit", Some("100".into())),
-        ]);
-        let value = self.get(&self.session, format!("/api/v1/registry/ready{tail}"))?;
-        let rows: Vec<Value> = list(value, &["items", "tasks"])?;
-        let mut found: Vec<tasks::Task> = rows.iter().map(task_from).collect::<Result<_>>()?;
-        found.sort_by(|a, b| {
-            priority_rank(a.priority.as_deref())
-                .cmp(&priority_rank(b.priority.as_deref()))
-                .then_with(|| stage_rank(a.stage.as_deref()).cmp(&stage_rank(b.stage.as_deref())))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok(found)
+        self.registry_ready_tasks(area, 100).map(|(tasks, _)| tasks)
+    }
+
+    fn ready_task_page(
+        &self,
+        area: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<tasks::Task>, bool)> {
+        self.registry_ready_tasks(area, limit)
     }
 
     fn block_task(

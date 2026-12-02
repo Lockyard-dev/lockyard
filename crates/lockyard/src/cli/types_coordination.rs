@@ -340,11 +340,16 @@ pub(super) enum TaskCommand {
         #[arg(long, default_value_t = 50)]
         limit: u16,
     },
-    /// Search cloud registry metadata. Encrypted content is not searched by the server.
+    /// Find tasks by phrase. Omit the phrase to list raw cloud registry records by metadata.
     Search {
         query: Option<String>,
+        /// Use the registry metadata query, including task IDs and links, and return raw records.
+        #[arg(long, conflicts_with_all = ["prefix", "author"])]
+        metadata: bool,
         #[arg(long)]
         status: Option<String>,
+        #[arg(long, requires = "query")]
+        prefix: Option<String>,
         #[arg(long)]
         actor: Option<String>,
         #[arg(long)]
@@ -353,7 +358,9 @@ pub(super) enum TaskCommand {
         kind: Option<String>,
         #[arg(long)]
         priority: Option<String>,
-        #[arg(long, default_value_t = 50)]
+        #[arg(long, requires = "query")]
+        author: Option<String>,
+        #[arg(long, default_value_t = lockyard_core::task_search::DEFAULT_LIMIT as u16)]
         limit: u16,
         #[arg(long)]
         cursor: Option<String>,

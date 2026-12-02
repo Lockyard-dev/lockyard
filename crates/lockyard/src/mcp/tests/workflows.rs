@@ -105,6 +105,78 @@
     }
 
     #[test]
+    fn task_text_search_returns_a_filtered_cyrillic_phrase_and_cursor() {
+        let dir = project();
+        for body in [
+            "ЁЖ ждёт РЕШЕНИЕ ВЛАДЕЛЬЦА.",
+            "решение владельца получено",
+            "решение принято другим владельцем",
+        ] {
+            let added = call(
+                &dir,
+                "lead",
+                "task_add",
+                json!({"title": "Задача", "body": body}),
+            );
+            assert_eq!(added["isError"], false, "{added}");
+        }
+        let mut args = json!({
+            "action": "search", "q": "решение владельца", "status": "open", "prefix": "D", "limit": 1
+        });
+        let first = compact_call(&dir, "lead", "tasks", args.clone());
+        assert_eq!(first["isError"], false, "{first}");
+        let first = &first["structuredContent"];
+        assert_eq!(first["tasks"][0]["id"], "D-2");
+        assert_eq!(first["tasks"][0]["snippet"], "решение владельца получено");
+        args["cursor"] = first["cursor"].clone();
+        assert!(args["cursor"].is_string(), "{first}");
+        let next = compact_call(&dir, "lead", "tasks", args);
+        assert_eq!(next["isError"], false, "{next}");
+        let next = &next["structuredContent"];
+        assert_eq!(next["tasks"][0]["id"], "D-1");
+        assert_eq!(next["tasks"][0]["snippet"], "ЁЖ ждёт РЕШЕНИЕ ВЛАДЕЛЬЦА.");
+        assert!(next["cursor"].is_null(), "{next}");
+
+        let folded = compact_call(
+            &dir,
+            "lead",
+            "tasks",
+            json!({"action":"search","q":"еж ждет","author":" \t "}),
+        );
+        assert_eq!(
+            folded["structuredContent"]["tasks"][0]["id"], "D-1",
+            "{folded}"
+        );
+        for args in [
+            json!({"action":"search","q":" "}),
+            json!({"action":"search","q":"еж","limit":0}),
+            json!({"action":"search","q":"еж","cursor":"invalid"}),
+        ] {
+            let result = compact_call(&dir, "lead", "tasks", args);
+            assert_eq!(result["isError"], true, "{result}");
+        }
+    }
+
+    #[test]
+    fn task_text_search_compact_list_announces_remaining_ready_tasks() {
+        let dir = project();
+        let mut store = Store::open(dir.path()).unwrap();
+        for n in 1..=101 {
+            store.add_task("lead", "Ready", "", n).unwrap();
+        }
+        let listed = compact_call(&dir, "lead", "tasks", json!({"action":"list"}));
+        assert_eq!(listed["isError"], false, "{listed}");
+        let text: Value = serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(text.is_array(), "the first text item must be a task array");
+        assert_eq!(text, listed["structuredContent"]["tasks"]);
+        let more: Value = serde_json::from_str(listed["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(more, json!({"has_more":true}));
+        let listed = &listed["structuredContent"];
+        assert_eq!(listed["tasks"].as_array().unwrap().len(), 100);
+        assert_eq!(listed["has_more"], true);
+    }
+
+    #[test]
     fn start_work_forwards_task_lease_ttl_with_and_without_paths() {
         for with_paths in [false, true] {
             let dir = project();

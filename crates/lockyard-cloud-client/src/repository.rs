@@ -228,6 +228,19 @@ impl<T: Transport> Transport for RepositoryTransport<T> {
     fn registry_auto_area(&self, session: &str) -> Result<bool, ClientError> {
         self.inner.registry_auto_area(session)
     }
+    fn registry_task_search(&self, session: &str) -> Result<bool, ClientError> {
+        self.inner.registry_task_search(session)
+    }
+    fn delegated_task_search(
+        &self,
+        session: &str,
+        query: &lockyard_core::task_search::TaskSearch,
+    ) -> Option<lockyard_core::Result<lockyard_core::task_search::TaskSearchPage>> {
+        self.inner.delegated_task_search(session, query)
+    }
+    fn task_search_cache(&self) -> Option<&crate::TaskSearchCache> {
+        self.inner.task_search_cache()
+    }
 
     fn mail_open_v1(&self, session: &str) -> Result<bool, ClientError> {
         self.inner.mail_open_v1(session)

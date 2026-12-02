@@ -1,6 +1,7 @@
 // Copyright 2026 The Lockyard Authors. Licensed under the Apache License, Version 2.0.
 
 use super::*;
+use lockyard_core::task_search::TaskSearch;
 
 pub(super) fn run_task(
     mut opened: Opened,
@@ -85,14 +86,49 @@ pub(super) fn run_task(
         }
         TaskCommand::Search {
             query,
+            metadata,
             status,
+            prefix,
             actor,
             area,
             kind,
             priority,
+            author,
             limit,
             cursor,
         } => {
+            if !metadata && let Some(q) = query.as_ref() {
+                let page = store.task_text_search(&TaskSearch {
+                    q: q.clone(),
+                    status,
+                    prefix,
+                    actor,
+                    area,
+                    kind,
+                    priority,
+                    author,
+                    limit: i64::from(limit),
+                    cursor,
+                })?;
+                let mut text = join(
+                    &page.tasks,
+                    |hit| {
+                        format!(
+                            "{}  {}  {}  {}\n  {}",
+                            hit.id,
+                            hit.status,
+                            hit.priority.as_deref().unwrap_or("-"),
+                            escape_controls(&hit.title),
+                            escape_controls(&hit.snippet),
+                        )
+                    },
+                    "no matching tasks",
+                );
+                if let Some(cursor) = &page.cursor {
+                    text.push_str(&format!("\nNext cursor: {}", escape_controls(cursor)));
+                }
+                return output(&page, text);
+            }
             let data = store.registry_search(&json!({"q":query,"status":status,"actor":actor,"area":area,"type":kind,"priority":priority,"limit":limit,"cursor":cursor}))?;
             return output(
                 &data,

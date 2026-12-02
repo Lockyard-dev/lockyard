@@ -183,15 +183,38 @@ pub(super) fn run_tool(
         "tasks" => {
             let backend = &mut opened.backend;
             let action = args.some_text("action")?.ok_or_else(|| Error::Invalid(
-                "action must be a string; allowed actions: list, show, claim, submit, block, unblock, review, accept, reject, cancel, close".into(),
+                "action must be a string; allowed actions: list, search, show, claim, submit, block, unblock, review, accept, reject, cancel, close".into(),
             ))?;
             match action.as_str() {
                 "list" => {
                     let area = args.some_text("area")?;
                     let prefix = args.some_text("prefix")?;
                     let selector = area.as_deref().or(prefix.as_deref());
-                    let tasks = backend.ready_tasks(selector)?;
-                    encode(&tasks)
+                    let limit = args.some_int("limit")?.unwrap_or(100);
+                    if !(1..=100).contains(&limit) {
+                        return Err(Error::Invalid("list limit must be 1 to 100".into()));
+                    }
+                    let (tasks, has_more) = backend.ready_task_page(selector, limit as usize)?;
+                    let mut result = json!({"tasks": tasks, "has_more": has_more});
+                    if is_cloud && has_more {
+                        result["has_more_is_estimate"] = json!(true);
+                    }
+                    Ok(result)
+                }
+                "search" => {
+                    use lockyard_core::task_search::{DEFAULT_LIMIT, TaskSearch};
+                    encode(&backend.task_text_search(&TaskSearch {
+                        q: args.text("q")?.into(),
+                        status: args.some_text("status")?,
+                        prefix: args.some_text("prefix")?,
+                        area: args.some_text("area")?,
+                        priority: args.some_text("priority")?,
+                        author: args.some_text("author")?,
+                        actor: None,
+                        kind: None,
+                        limit: args.some_int("limit")?.unwrap_or(DEFAULT_LIMIT),
+                        cursor: args.some_text("cursor")?,
+                    })?)
                 }
                 "show" => {
                     let id = args.task_key_for(is_cloud)?;

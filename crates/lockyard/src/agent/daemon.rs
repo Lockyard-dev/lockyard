@@ -26,6 +26,7 @@ use lockyard_core::proto::{
     DirtyPath, EventPage, EventQuery, InboxQuery, LostClaim, Message, PathCheck, PresenceBeat,
     QueueEntry, SessionActivity, SessionState, Stamp, Stream, rfc3339,
 };
+use lockyard_core::task_search::TaskSearch;
 use lockyard_core::zones::Conflict;
 use lockyard_core::{Backend, Error, ZonePath};
 use mail_push::PushState;
@@ -78,6 +79,9 @@ const STATUS_PEER_READ: Duration = Duration::from_millis(1);
 const MAX_STATUS_CALLERS: usize = 128;
 /// A tiny collection window lets simultaneous identical calls share a *new* network generation.
 const STATUS_COALESCE_WINDOW: Duration = Duration::from_millis(2);
+const TASK_SEARCH_LIMIT: Duration = Duration::from_secs(35);
+const TASK_SEARCH_PEER_CHECK: Duration = Duration::from_millis(20);
+const MAX_TASK_SEARCH_WAITERS: usize = 32;
 
 #[derive(Default)]
 struct StatusReads {
@@ -450,6 +454,20 @@ fn write_class(call: &Call) -> WriteClass {
 type StatusKey = (String, Option<String>);
 type CachedStatus = (Instant, SystemTime, lockyard_core::StatusRead);
 
+struct TaskSearchFlight {
+    session: String,
+    query: TaskSearch,
+    deadline: Instant,
+    cancellation: Cancellation,
+    state: Mutex<TaskSearchFlightState>,
+    ready: Condvar,
+}
+
+struct TaskSearchFlightState {
+    waiters: usize,
+    reply: Option<Reply>,
+}
+
 struct Shared<T: Transport + 'static> {
     transport: Arc<T>,
     #[cfg(test)]
@@ -479,6 +497,7 @@ struct Shared<T: Transport + 'static> {
     status_reads: Mutex<StatusReads>,
     status_ready: Condvar,
     status_cache: Mutex<HashMap<StatusKey, CachedStatus>>,
+    task_search_flight: Mutex<Option<Arc<TaskSearchFlight>>>,
     status_pool_warm: Arc<AtomicBool>,
     /// Sessions whose caller-driven status read is on the network right now. That read fetches
     /// the unread count itself, so upkeep must not send a second inbox read for them.
@@ -1030,6 +1049,132 @@ impl<T: Transport + 'static> Shared<T> {
                 )
                 .unwrap_or_else(PoisonError::into_inner);
             reads = guard;
+        }
+    }
+
+    fn task_search_with_peer(
+        self: &Arc<Self>,
+        session: String,
+        query: TaskSearch,
+        peer_gone: &mut dyn FnMut() -> bool,
+    ) -> Reply {
+        if let Err(error) = query.validate() {
+            return Reply::failed(ClientError::Invalid(error.to_string()));
+        }
+        let flight = {
+            let mut slot = self
+                .task_search_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(flight) = slot.as_ref() {
+                let mut state = flight.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if flight.session != session
+                    || flight.query != query
+                    || flight.cancellation.is_cancelled()
+                    || state.waiters >= MAX_TASK_SEARCH_WAITERS
+                {
+                    return Reply::failed(ClientError::Transport(
+                        "agent task search is busy; retry after the current search".into(),
+                    ));
+                }
+                state.waiters += 1;
+                Arc::clone(flight)
+            } else {
+                let flight = Arc::new(TaskSearchFlight {
+                    session,
+                    query,
+                    deadline: Instant::now() + TASK_SEARCH_LIMIT,
+                    cancellation: Cancellation::new(),
+                    state: Mutex::new(TaskSearchFlightState {
+                        waiters: 1,
+                        reply: None,
+                    }),
+                    ready: Condvar::new(),
+                });
+                let worker = Arc::clone(&flight);
+                let shared = Arc::clone(self);
+                if let Err(error) =
+                    thread::Builder::new()
+                        .name("task-search".into())
+                        .spawn(move || {
+                            let reply = shared.task_search_network(&worker);
+                            let mut slot = shared
+                                .task_search_flight
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            let mut state =
+                                worker.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            *slot = None;
+                            if state.waiters > 0 {
+                                state.reply = Some(reply);
+                            }
+                            worker.ready.notify_all();
+                        })
+                {
+                    return Reply::failed(ClientError::Transport(error.to_string()));
+                }
+                *slot = Some(Arc::clone(&flight));
+                flight
+            }
+        };
+        let mut state = flight.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            drop(state);
+            let disconnected = peer_gone() || self.stopped();
+            state = flight.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let remaining = flight.deadline.saturating_duration_since(Instant::now());
+            if disconnected || remaining.is_zero() {
+                state.waiters -= 1;
+                if state.waiters == 0 {
+                    flight.cancellation.cancel();
+                }
+                let detail = if disconnected {
+                    "task search caller disconnected"
+                } else {
+                    "agent task search deadline exceeded"
+                };
+                return Reply::failed(ClientError::Transport(detail.into()));
+            }
+            if let Some(reply) = state.reply.clone() {
+                state.waiters -= 1;
+                return reply;
+            }
+            (state, _) = flight
+                .ready
+                .wait_timeout(state, remaining.min(TASK_SEARCH_PEER_CHECK))
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn task_search_network(&self, flight: &TaskSearchFlight) -> Reply {
+        self.hear(&flight.session);
+        let backend = CloudBackend::new(Arc::clone(&self.transport), &flight.session);
+        match backend.task_text_search_with_budget(
+            &flight.query,
+            flight.deadline,
+            flight.cancellation.clone(),
+        ) {
+            Ok(page) => Reply {
+                value: Some(json!(page)),
+                ..Reply::default()
+            },
+            Err(Error::Cloud {
+                code,
+                status,
+                details,
+                message,
+            }) => Reply::failed(ClientError::Protocol(lockyard_cloud_client::Problem {
+                code,
+                status,
+                details,
+                detail: message,
+            })),
+            Err(error) => Reply::failed(ClientError::Protocol(lockyard_cloud_client::Problem {
+                code: error.kind().into(),
+                status: None,
+                details: Value::Null,
+                detail: error.to_string(),
+            })),
         }
     }
 
@@ -1885,6 +2030,7 @@ impl<T: Transport + 'static> Shared<T> {
                 .mail_open_v1_within(&self.session, std::time::Duration::ZERO)
                 .unwrap_or(false),
             status_read_v1: true,
+            task_search_v1: true,
             status_read_abandoned,
             pid: std::process::id(),
             view_fresh: view.fresh(self.timing().fresh),
@@ -1993,6 +2139,9 @@ impl<T: Transport + 'static> Shared<T> {
                 repository,
                 deadline_ms,
             } => self.status_read(&session, repository.as_deref(), deadline_ms),
+            Request::TaskSearch { session, query } => {
+                self.task_search_with_peer(session, query, &mut || false)
+            }
             Request::TakeMail {
                 session,
                 limit,
@@ -2603,39 +2752,33 @@ fn answer<T: Transport + 'static>(shared: &Arc<Shared<T>>, stream: UnixStream) -
                     delegated,
                 ) =>
             {
-                reader.get_ref().set_read_timeout(Some(STATUS_PEER_READ))?;
-                let mut disconnected = false;
-                let reply = shared.status_read_with_peer(
-                    &session,
-                    repository.as_deref(),
-                    deadline_ms,
-                    &mut || {
-                        if disconnected {
-                            return true;
-                        }
-                        let mut bytes = [0u8; 1024];
-                        match reader.read(&mut bytes) {
-                            Ok(0) => disconnected = true,
-                            Ok(count) => {
-                                pending.extend_from_slice(&bytes[..count]);
-                                disconnected = pending.len() > MAX_REQUEST_BYTES as usize;
-                            }
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    io::ErrorKind::WouldBlock
-                                        | io::ErrorKind::TimedOut
-                                        | io::ErrorKind::Interrupted
-                                ) => {}
-                            Err(_) => disconnected = true,
-                        }
-                        disconnected
-                    },
-                );
-                if disconnected {
+                let Some(reply) = with_socket_peer(&mut reader, &mut pending, |peer| {
+                    shared.status_read_with_peer(&session, repository.as_deref(), deadline_ms, peer)
+                })?
+                else {
                     return Ok(());
-                }
-                reader.get_ref().set_read_timeout(Some(IDLE_CONNECTION))?;
+                };
+                reply
+            }
+            Ok(Envelope {
+                workspace,
+                expected_token_id,
+                credential_proof,
+                delegated,
+                request: Request::TaskSearch { session, query },
+            }) if workspace == shared.config.workspace
+                && shared.accepts_credential(
+                    expected_token_id.as_deref(),
+                    credential_proof.as_ref(),
+                    delegated,
+                ) =>
+            {
+                let Some(reply) = with_socket_peer(&mut reader, &mut pending, |peer| {
+                    shared.task_search_with_peer(session, query, peer)
+                })?
+                else {
+                    return Ok(());
+                };
                 reply
             }
             Ok(envelope) => shared.handle(envelope),
@@ -2643,6 +2786,39 @@ fn answer<T: Transport + 'static>(shared: &Arc<Shared<T>>, stream: UnixStream) -
         };
         write_reply(&mut writer, &reply)?;
     }
+}
+
+fn with_socket_peer(
+    reader: &mut BufReader<UnixStream>,
+    pending: &mut Vec<u8>,
+    read: impl FnOnce(&mut dyn FnMut() -> bool) -> Reply,
+) -> io::Result<Option<Reply>> {
+    reader.get_ref().set_read_timeout(Some(STATUS_PEER_READ))?;
+    let mut disconnected = false;
+    let reply = read(&mut || {
+        if disconnected {
+            return true;
+        }
+        let mut bytes = [0u8; 1024];
+        match reader.read(&mut bytes) {
+            Ok(0) => disconnected = true,
+            Ok(count) => {
+                pending.extend_from_slice(&bytes[..count]);
+                disconnected = pending.len() > MAX_REQUEST_BYTES as usize;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => disconnected = true,
+        }
+        disconnected
+    });
+    reader.get_ref().set_read_timeout(Some(IDLE_CONNECTION))?;
+    Ok((!disconnected).then_some(reply))
 }
 
 fn write_reply(writer: &mut UnixStream, reply: &Reply) -> io::Result<()> {
@@ -2778,6 +2954,7 @@ impl<T: Transport + 'static> Daemon<T> {
             repository_capabilities: Mutex::new(HashSet::new()),
             status_reads: Mutex::new(StatusReads::default()),
             status_cache: Mutex::new(HashMap::new()),
+            task_search_flight: Mutex::new(None),
             status_ready: Condvar::new(),
             status_pool_warm: Arc::new(AtomicBool::new(false)),
             status_network_sessions: Mutex::new(HashMap::new()),
@@ -3350,6 +3527,233 @@ mod tests {
             state_root: dir.join("state"),
             timing,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_text_search_agent_reuses_an_authorized_copy_across_socket_clients() {
+        use lockyard_cloud_client::fake::{FakeServer as HttpFake, Reply as HttpReply};
+        use lockyard_core::{Backend, task_search::TaskSearch};
+        let server = HttpFake::start_routed_with_capabilities(&["registry_task_search_v1"]);
+        let url = server.url();
+        let current = json!({"id":"D-3","version":1,"status":"ready","title":"private phrase",
+            "updated_at":"2026-11-29T00:00:03Z"});
+        let revoked = json!({"id":"D-2","version":1,"status":"ready","title":"private phrase",
+            "updated_at":"2026-11-29T00:00:02Z"});
+        let older = json!({"id":"D-1","version":1,"status":"ready","title":"private phrase",
+            "updated_at":"2026-11-29T00:00:01Z"});
+        let items = "/api/v1/registry/items";
+        server.enqueue(
+            "/api/v1/registry/items/search",
+            HttpReply::json(200, json!({"encrypted_fields_not_searched":true})),
+        );
+        server.enqueue(
+            items,
+            HttpReply::json(200, json!({"items":[current, revoked, older]})),
+        );
+        server.enqueue(
+            "/api/v1/registry/items/D-2",
+            HttpReply::json(
+                404,
+                json!({"error":{"code":"not_found","message":"not found"}}),
+            ),
+        );
+        server.enqueue(
+            items,
+            HttpReply::json(200, json!({"items":[current, older]})),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path(), timing());
+        cfg.url = url.clone();
+        let path = cfg.socket.clone();
+        let client = lockyard_cloud_client::Client::new(&url, "fixture-token".into()).unwrap();
+        let _daemon = Daemon::start(cfg, client).unwrap();
+        let search = |query: &TaskSearch| {
+            let socket = AgentSocket::connect(&path, &url, "team", Duration::from_secs(5)).unwrap();
+            CloudBackend::new(socket, "alice")
+                .task_text_search(query)
+                .unwrap()
+        };
+        let mut query: TaskSearch =
+            serde_json::from_value(json!({"q":"private phrase", "limit":1})).unwrap();
+        let first = search(&query);
+        assert_eq!(first.tasks[0].id, "D-3");
+        query.cursor = first.cursor;
+        let second = search(&query);
+        assert_eq!(second.tasks[0].id, "D-1");
+        assert!(second.cursor.is_none());
+        let routes: Vec<_> = server
+            .requests()
+            .into_iter()
+            .map(|call| call.path)
+            .filter(|path| path.starts_with(items))
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                format!("{items}/search?limit=1"),
+                format!("{items}?limit=100"),
+                format!("{items}/D-2"),
+                format!("{items}?limit=100")
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_text_search_agent_checks_for_required_encryption_after_reading_a_short_envelope() {
+        use lockyard_cloud_client::fake::{FakeServer as HttpFake, Reply as HttpReply};
+        use lockyard_core::{Backend, task_search::TaskSearch};
+        let server = HttpFake::start_routed_with_capabilities(&[]);
+        let url = server.url();
+        let workspace = "0ef2574f-a0b6-43d7-bf28-45964cd0b7ae";
+        let policy = "/api/v1/workspace/encryption";
+        let items = "/api/v1/registry/items";
+        let old = json!({"id":"D-1","status":"ready","title":"private phrase"});
+        let new = json!({"id":"D-2","status":"ready","title":"lyenc1.server_key-2026.AA",
+            "body":"private phrase"});
+        server.enqueue(
+            policy,
+            HttpReply::json(
+                200,
+                json!({
+                    "workspace_id":workspace, "encryption":"off"
+                }),
+            ),
+        );
+        server.enqueue(items, HttpReply::json(200, json!({"items":[old]})));
+        server.enqueue(items, HttpReply::json(200, json!({"items":[old, new]})));
+        server.enqueue(
+            policy,
+            HttpReply::json(
+                200,
+                json!({
+                    "workspace_id":workspace, "encryption":"required", "key_id":"server_key-2026"
+                }),
+            ),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path(), timing());
+        cfg.url = url.clone();
+        let path = cfg.socket.clone();
+        let client = lockyard_cloud_client::Client::new(&url, "fixture-token".into())
+            .unwrap()
+            .configure_content_encryption("alice")
+            .unwrap();
+        let _daemon = Daemon::start(cfg, client).unwrap();
+        let query: TaskSearch =
+            serde_json::from_value(json!({"q":"private phrase", "limit":50})).unwrap();
+        let search = || {
+            let socket = AgentSocket::connect(&path, &url, "team", Duration::from_secs(5)).unwrap();
+            CloudBackend::new(socket, "alice").task_text_search(&query)
+        };
+        assert_eq!(search().unwrap().tasks[0].id, "D-1");
+        assert_eq!(
+            search().unwrap_err().kind(),
+            "task_search_content_unavailable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_text_search_agent_shares_live_work_and_cancels_an_abandoned_search() {
+        use lockyard_cloud_client::fake::{FakeServer as HttpFake, Reply as HttpReply};
+        let server = HttpFake::start_routed_with_capabilities(&[]);
+        let url = server.url();
+        let items = "/api/v1/registry/items";
+        let (release_shared, shared_gate) = channel();
+        let (release_abandoned, abandoned_gate) = channel();
+        let hit = json!({"id":"D-1","status":"ready","title":"private phrase"});
+        server.enqueue(
+            items,
+            HttpReply::json(200, json!({"items":[hit]})).gated(shared_gate),
+        );
+        server.enqueue(
+            items,
+            HttpReply::json(200, json!({"items":[], "cursor":"must-not-fetch"}))
+                .gated(abandoned_gate),
+        );
+        server.enqueue(items, HttpReply::json(200, json!({"items":[hit]})));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path(), timing());
+        cfg.url = url.clone();
+        let path = cfg.socket.clone();
+        let client = lockyard_cloud_client::Client::new(&url, "fixture-token".into()).unwrap();
+        let daemon = Daemon::start(cfg, client).unwrap();
+        let connect = |session: &str| {
+            let mut stream = UnixStream::connect(&path).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let envelope = Envelope {
+                workspace: "team".into(),
+                expected_token_id: None,
+                credential_proof: None,
+                delegated: false,
+                request: Request::TaskSearch {
+                    session: session.into(),
+                    query: serde_json::from_value(json!({"q":"private phrase", "limit":1}))
+                        .unwrap(),
+                },
+            };
+            writeln!(stream, "{}", serde_json::to_string(&envelope).unwrap()).unwrap();
+            stream
+        };
+        let requests = || {
+            server
+                .requests()
+                .into_iter()
+                .filter(|call| call.path.starts_with(items))
+                .map(|call| call.path)
+                .collect::<Vec<_>>()
+        };
+        let flight = || daemon.shared.task_search_flight.lock().unwrap().clone();
+
+        let first = connect("alice");
+        wait_for("first search on the network", || requests().len() == 1);
+        let mut second = connect("alice");
+        let shared = flight().unwrap();
+        wait_for("identical search to join", || {
+            shared.state.lock().unwrap().waiters == 2
+        });
+        let mut other_session = connect("bob");
+        assert!(
+            status_peer_reply(&mut other_session)
+                .error
+                .unwrap()
+                .to_string()
+                .contains("busy")
+        );
+        drop(first);
+        wait_for("first search caller to leave", || {
+            shared.state.lock().unwrap().waiters == 1
+        });
+        assert!(!shared.cancellation.is_cancelled());
+        release_shared.send(()).unwrap();
+        assert_eq!(
+            status_peer_reply(&mut second).value.unwrap()["tasks"][0]["id"],
+            "D-1"
+        );
+        assert_eq!(requests().len(), 1);
+
+        let abandoned_peer = connect("alice");
+        wait_for("abandoned search to reach HTTP", || requests().len() == 2);
+        let abandoned = flight().unwrap();
+        drop(abandoned_peer);
+        wait_for("disconnect to cancel HTTP work", || {
+            abandoned.cancellation.is_cancelled()
+        });
+        release_abandoned.send(()).unwrap();
+        wait_for("cancelled search to free admission", || flight().is_none());
+        let mut retry = connect("alice");
+        assert_eq!(
+            status_peer_reply(&mut retry).value.unwrap()["tasks"][0]["id"],
+            "D-1"
+        );
+        assert_eq!(requests(), vec![format!("{items}?limit=100"); 3]);
     }
 
     #[cfg(unix)]

@@ -371,6 +371,22 @@ pub trait Backend {
     fn ready_tasks(&self, _area: Option<&str>) -> Result<Vec<tasks::Task>> {
         self.tasks(Some(tasks::Status::Open), false)
     }
+    fn ready_task_page(
+        &self,
+        area: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<tasks::Task>, bool)> {
+        let mut tasks = self.ready_tasks(area)?;
+        let has_more = tasks.len() > limit;
+        tasks.truncate(limit);
+        Ok((tasks, has_more))
+    }
+    fn task_text_search(
+        &self,
+        _query: &crate::task_search::TaskSearch,
+    ) -> Result<crate::task_search::TaskSearchPage> {
+        cloud("task text search")
+    }
     fn block_task(
         &mut self,
         _agent: &str,
@@ -1169,6 +1185,35 @@ impl Backend for Store {
         include_final: bool,
     ) -> Result<Vec<tasks::Task>> {
         Store::tasks(self, status, include_final)
+    }
+
+    fn task_text_search(
+        &self,
+        query: &crate::task_search::TaskSearch,
+    ) -> Result<crate::task_search::TaskSearchPage> {
+        query.validate()?;
+        if query.actor.is_some() || query.kind.is_some() {
+            return cloud("task search by actor or type");
+        }
+        query.validate_local_cursor()?;
+        let index = crate::task_search::TaskSearchIndex::new()?;
+        if query
+            .area
+            .as_deref()
+            .is_none_or(|area| area.eq_ignore_ascii_case("general"))
+        {
+            let status = query.status.as_deref().and_then(tasks::Status::parse);
+            for task in Store::tasks(self, status, false)? {
+                if query.includes(&task, &task.author) {
+                    index.insert(
+                        &task,
+                        task.updated_at.saturating_mul(10_000),
+                        task.evidence.as_deref(),
+                    )?;
+                }
+            }
+        }
+        index.finish()?.page(query)
     }
 
     fn task(&self, id: &str) -> Result<tasks::Task> {
