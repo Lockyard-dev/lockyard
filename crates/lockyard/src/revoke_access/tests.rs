@@ -13,6 +13,7 @@ use std::{
 const URL: &str = "https://example.test";
 const OTHER: &str = "https://other.test";
 const WORKSPACE_ID: &str = "11111111-1111-4111-8111-111111111111";
+const NODE_WORKSPACE_ID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const TARGET: &str = "44444444-4444-4444-8444-444444444444";
 
 thread_local! {
@@ -177,6 +178,7 @@ fn bind_key_then_revoke_cli_and_mcp_match_the_canonical_server_scope() {
 fn revoke_preflight_uses_the_durable_outcome() {
     check_in_clean_process(
         "revoke_access::tests::revoke_preflight_uses_the_durable_outcome",
+        None,
         |root| {
             configure(root, URL, "team");
             let state = root.join(".lockyard/private-revocations");
@@ -300,56 +302,63 @@ fn signed_receipt(
     }
 }
 
+fn save_signed_receipt(root: &Path, target: RevocationTarget, label: Option<&str>) -> Pending {
+    use ring::signature::KeyPair;
+    let state = root.join(".lockyard/private-revocations");
+    private_directory(&state).unwrap();
+    let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let public_key = key.public_key().as_ref();
+    let trust = RevocationTrust {
+        workspace_id: WORKSPACE_ID.into(),
+        key_id: digest(public_key),
+        public_key: hex(public_key),
+        server_origin: URL.into(),
+    };
+    save(
+        &state.join(format!("trust-{}.json", digest(URL.as_bytes()))),
+        &trust,
+    )
+    .unwrap();
+
+    let body = json!({"target":target,"reason_code":"owner_request"}).to_string();
+    let identity = digest(format!("{URL}\n{WORKSPACE_ID}\n{body}").as_bytes());
+    let now = crate::now_ms();
+    let pending = Pending {
+        version: 1,
+        protocol: 1,
+        path: "/api/v1/revocations".into(),
+        origin: URL.into(),
+        workspace_id: WORKSPACE_ID.into(),
+        workspace_label: label.map(str::to_owned),
+        key: "cert-pin-fixture".into(),
+        body,
+        created_at_ms: now,
+        attempted: true,
+        receipt: Some(signed_receipt(target, &key, now)),
+    };
+    save(&state.join(format!("{identity}.json")), &pending).unwrap();
+    TRANSPORT.set(Some(
+        ureq::builder()
+            .middleware(|_: ureq::Request, _: ureq::MiddlewareNext<'_>| {
+                panic!("workspace preflight must finish before HTTP")
+            })
+            .build(),
+    ));
+    pending
+}
+
 #[test]
 fn signed_cert_pin_receipt_is_scoped_to_the_configured_workspace() {
     check_in_clean_process(
         "revoke_access::tests::signed_cert_pin_receipt_is_scoped_to_the_configured_workspace",
+        None,
         |root| {
-            use ring::signature::KeyPair;
-            let state = root.join(".lockyard/private-revocations");
-            private_directory(&state).unwrap();
-            let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
-            let public_key = key.public_key().as_ref();
-            let trust = RevocationTrust {
-                workspace_id: WORKSPACE_ID.into(),
-                key_id: digest(public_key),
-                public_key: hex(public_key),
-                server_origin: URL.into(),
-            };
-            save(
-                &state.join(format!("trust-{}.json", digest(URL.as_bytes()))),
-                &trust,
-            )
-            .unwrap();
             let fingerprint = "ab".repeat(32);
             let target = RevocationTarget::CertPin {
                 certificate_sha256: fingerprint.clone(),
             };
-            let body = json!({"target":target,"reason_code":"owner_request"}).to_string();
-            let identity = digest(format!("{URL}\n{WORKSPACE_ID}\n{body}").as_bytes());
-            let now = crate::now_ms();
-            let pending = Pending {
-                version: 1,
-                protocol: 1,
-                path: "/api/v1/revocations".into(),
-                origin: URL.into(),
-                workspace_id: WORKSPACE_ID.into(),
-                workspace_label: None,
-                key: "cert-pin-fixture".into(),
-                body,
-                created_at_ms: now,
-                attempted: true,
-                receipt: Some(signed_receipt(target.clone(), &key, now)),
-            };
-            save(&state.join(format!("{identity}.json")), &pending).unwrap();
-            TRANSPORT.set(Some(
-                ureq::builder()
-                    .middleware(|_: ureq::Request, _: ureq::MiddlewareNext<'_>| {
-                        panic!("workspace preflight must finish before HTTP")
-                    })
-                    .build(),
-            ));
-
+            let pending = save_signed_receipt(root, target.clone(), None);
+            let state = root.join(".lockyard/private-revocations");
             for surface in [None, Some(Surface::Compact), Some(Surface::Full)] {
                 let invoke =
                     || invoke_target(root, surface, json!(target), ["cert-pin", &fingerprint]);
@@ -357,14 +366,14 @@ fn signed_cert_pin_receipt_is_scoped_to_the_configured_workspace() {
                 let original = invoke();
                 assert_eq!(original["cloud_committed"], true, "{original}");
                 assert_eq!(original["epoch"], 1);
-                configure(root, URL, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+                configure(root, URL, NODE_WORKSPACE_ID);
                 let other = invoke();
                 assert_eq!(other["cloud_committed"], false, "{other}");
                 assert!(other["epoch"].is_null());
                 assert_eq!(other["code"], "revocation_signer_untrusted");
 
                 // If B has its own in-flight operation, stale trust for A cannot prove a refusal.
-                let id_b = operation_id(URL, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", &pending.body);
+                let id_b = operation_id(URL, NODE_WORKSPACE_ID, &pending.body);
                 let lock = operation_lock(&state.join(format!("{id_b}.lock"))).unwrap();
                 let busy = invoke();
                 assert!(busy["cloud_committed"].is_null());
@@ -376,10 +385,137 @@ fn signed_cert_pin_receipt_is_scoped_to_the_configured_workspace() {
     );
 }
 
+fn check_node_workspace_receipt(root: &Path, surface: Option<Surface>) {
+    let target = RevocationTarget::Token {
+        token_id: TARGET.into(),
+    };
+    let pending = save_signed_receipt(root, target, Some("team"));
+    configure(root, URL, "team");
+    let other = invoke(root, surface);
+    assert_eq!(other["cloud_committed"], false, "{other}");
+    assert_eq!(other["epoch"], Value::Null);
+    assert_eq!(other["code"], "revocation_signer_untrusted");
+
+    let id = operation_id(URL, NODE_WORKSPACE_ID, &pending.body);
+    let lock =
+        operation_lock(&root.join(format!(".lockyard/private-revocations/{id}.lock"))).unwrap();
+    let busy = invoke(root, surface);
+    assert_eq!(busy["cloud_committed"], Value::Null);
+    assert_eq!(busy["epoch"], Value::Null);
+    assert_eq!(busy["code"], "revocation_commit_unknown");
+    drop(lock);
+
+    configure(root, URL, WORKSPACE_ID);
+    let original = invoke(root, surface);
+    assert_eq!(original["cloud_committed"], true, "{original}");
+    assert_eq!(original["epoch"], 1);
+}
+
+#[test]
+fn node_workspace_receipt_cli() {
+    check_in_clean_process(
+        "revoke_access::tests::node_workspace_receipt_cli",
+        Some(NODE_WORKSPACE_ID),
+        |root| check_node_workspace_receipt(root, None),
+    );
+}
+
+#[test]
+fn node_workspace_receipt_compact() {
+    check_in_clean_process(
+        "revoke_access::tests::node_workspace_receipt_compact",
+        Some(NODE_WORKSPACE_ID),
+        |root| check_node_workspace_receipt(root, Some(Surface::Compact)),
+    );
+}
+
+#[test]
+fn node_workspace_receipt_full() {
+    check_in_clean_process(
+        "revoke_access::tests::node_workspace_receipt_full",
+        Some(NODE_WORKSPACE_ID),
+        |root| check_node_workspace_receipt(root, Some(Surface::Full)),
+    );
+}
+
+#[test]
+fn node_workspace_receipt_with_legacy_journal() {
+    check_in_clean_process(
+        "revoke_access::tests::node_workspace_receipt_with_legacy_journal",
+        Some(WORKSPACE_ID),
+        |root| {
+            let target = RevocationTarget::Token {
+                token_id: TARGET.into(),
+            };
+            save_signed_receipt(root, target, None);
+            configure(root, URL, "team");
+            for surface in [None, Some(Surface::Compact), Some(Surface::Full)] {
+                let outcome = invoke(root, surface);
+                assert_eq!(outcome["cloud_committed"], true, "{outcome}");
+                assert_eq!(outcome["epoch"], 1);
+            }
+        },
+    );
+}
+
+#[test]
+fn node_workspace_receipt_with_invalid_node_uuid() {
+    check_in_clean_process(
+        "revoke_access::tests::node_workspace_receipt_with_invalid_node_uuid",
+        Some("team"),
+        |root| {
+            let target = RevocationTarget::Token {
+                token_id: TARGET.into(),
+            };
+            save_signed_receipt(root, target, Some("team"));
+            configure(root, URL, "team");
+            for surface in [None, Some(Surface::Compact), Some(Surface::Full)] {
+                let outcome = invoke(root, surface);
+                assert_eq!(outcome["cloud_committed"], false, "{outcome}");
+                assert_eq!(outcome["code"], "revocation_workspace_unknown");
+                assert_eq!(outcome["epoch"], Value::Null);
+            }
+        },
+    );
+}
+
+#[test]
+fn node_workspace_receipt_without_uuid_or_signer_binding() {
+    check_in_clean_process(
+        "revoke_access::tests::node_workspace_receipt_without_uuid_or_signer_binding",
+        None,
+        |root| {
+            let target = RevocationTarget::Token {
+                token_id: TARGET.into(),
+            };
+            let pending = save_signed_receipt(root, target, Some("team"));
+            let state = root.join(".lockyard/private-revocations");
+            fs::remove_file(state.join(format!("trust-{}.json", digest(URL.as_bytes())))).unwrap();
+            configure(root, URL, "team");
+            for surface in [None, Some(Surface::Compact), Some(Surface::Full)] {
+                let outcome = invoke(root, surface);
+                assert_eq!(outcome["cloud_committed"], false, "{outcome}");
+                assert_eq!(outcome["code"], "revocation_signer_untrusted");
+                assert_eq!(outcome["epoch"], Value::Null);
+            }
+            // Another workspace may still be writing its first entry at this origin.
+            let id = operation_id(URL, NODE_WORKSPACE_ID, &pending.body);
+            let _lock = operation_lock(&state.join(format!("{id}.lock"))).unwrap();
+            for surface in [None, Some(Surface::Compact), Some(Surface::Full)] {
+                let busy = invoke(root, surface);
+                assert_eq!(busy["cloud_committed"], Value::Null);
+                assert_eq!(busy["code"], "revocation_commit_unknown");
+                assert_eq!(busy["epoch"], Value::Null);
+            }
+        },
+    );
+}
+
 #[test]
 fn bind_key_and_trust_refuse_unusable_endpoints_without_writes() {
     check_in_clean_process(
         "revoke_access::tests::bind_key_and_trust_refuse_unusable_endpoints_without_writes",
+        None,
         |root| {
             let command = |args| crate::run(Cli::try_parse_from(args).unwrap(), root);
             let bindings = credentials::path().unwrap();
@@ -414,7 +550,7 @@ fn bind_key_and_trust_refuse_unusable_endpoints_without_writes() {
     );
 }
 
-fn check_in_clean_process(name: &str, check: impl FnOnce(&Path)) {
+fn check_in_clean_process(name: &str, node_workspace: Option<&str>, check: impl FnOnce(&Path)) {
     const CHILD: &str = "LOCKYARD_TEST_LOCAL_PREFLIGHT_CHILD";
     if let Some(root) = std::env::var_os(CHILD) {
         let root = PathBuf::from(root);
@@ -423,7 +559,8 @@ fn check_in_clean_process(name: &str, check: impl FnOnce(&Path)) {
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
         .args(["--exact", name, "--nocapture"])
         .env_clear()
         .env(CHILD, root.path())
@@ -432,9 +569,11 @@ fn check_in_clean_process(name: &str, check: impl FnOnce(&Path)) {
         .env("TMPDIR", root.path())
         .env("LOCKYARD_URL", URL)
         .env("LOCKYARD_TOKEN", "local-preflight-fixture")
-        .current_dir(root.path())
-        .output()
-        .unwrap();
+        .current_dir(root.path());
+    if let Some(workspace) = node_workspace {
+        child.env("LOCKYARD_E2EE_WORKSPACE_ID", workspace);
+    }
+    let output = child.output().unwrap();
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "{}{}",

@@ -7,6 +7,7 @@ All notable changes to Lockyard are recorded here. The format follows
 
 ## [0.3.21] - 2026-12-01
 
+- Scope revocation receipts and epochs to the project UUID, the node's workspace UUID for named projects, or the pinned signer's UUID when neither supplies one.
 - Verify the configured workspace and signer before reporting a saved revocation receipt in the CLI and both MCP catalogs. A legacy receipt for an unverified workspace label yields an unknown outcome.
 - Repair unusable server URLs for the same key and workspace in saved logins and explicit key bindings.
 - Remove project-specific environment names from Codex MCP settings regardless of case, including forwarded names in `env_vars`.

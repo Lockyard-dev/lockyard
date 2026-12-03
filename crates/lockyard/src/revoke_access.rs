@@ -183,6 +183,26 @@ fn local_failure(code: &str, epoch: Option<u64>, peers: Vec<String>) -> Outcome 
     outcome
 }
 
+// None leaves workspace selection to the independently provisioned signer pin.
+fn requested_workspace_id(workspace: &str) -> std::result::Result<Option<String>, &'static str> {
+    let project_id = workspace.to_ascii_lowercase();
+    if lockyard_core::catalog::canonical_workspace_id(&project_id) {
+        return Ok(Some(project_id));
+    }
+    match std::env::var("LOCKYARD_E2EE_WORKSPACE_ID") {
+        Ok(value) => {
+            let node_id = value.to_ascii_lowercase();
+            if lockyard_core::catalog::canonical_workspace_id(&node_id) {
+                Ok(Some(node_id))
+            } else {
+                Err("revocation_workspace_unknown")
+            }
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("revocation_workspace_unknown"),
+    }
+}
+
 fn try_execute(
     cwd: &Path,
     target: RevocationTarget,
@@ -212,10 +232,19 @@ fn try_execute(
             ));
         }
     };
-    let normalized_workspace = workspace.to_ascii_lowercase();
-    let workspace_id = lockyard_core::catalog::canonical_workspace_id(&normalized_workspace)
-        .then_some(normalized_workspace.as_str());
-    let scope = Some((url.as_str(), workspace_id));
+    let requested_id = match requested_workspace_id(&workspace) {
+        Ok(id) => id,
+        Err(code) => {
+            return Ok(unscoped_failure(
+                code,
+                vec![],
+                &directory,
+                Some((&url, None)),
+                &body,
+            ));
+        }
+    };
+    let scope = Some((url.as_str(), requested_id.as_deref()));
     let (node_trust, peers) = match node_context(node_config.as_deref()) {
         Ok(context) => context,
         Err(error) => {
@@ -237,7 +266,9 @@ fn try_execute(
     };
     let Some(trust) = trust.filter(|trust| {
         trust.server_origin == url
-            && workspace_id.is_none_or(|id| trust.workspace_id == id)
+            && requested_id
+                .as_ref()
+                .is_none_or(|id| id == &trust.workspace_id)
             && trust.validate().is_ok()
     }) else {
         return Ok(unscoped_failure(
@@ -274,7 +305,7 @@ fn try_execute(
     }
     let epoch = match pending.receipt.as_ref() {
         Some(receipt) => {
-            if workspace_id.is_none()
+            if requested_id.is_none()
                 && pending.workspace_label.as_deref() != Some(workspace.as_str())
             {
                 return Ok(failed("revocation_commit_unknown", None, None, peers));
@@ -318,7 +349,8 @@ fn try_execute(
     let client = tests::with_test_transport(client);
     let session = client.service_session("lockyard-revoke");
     if pending.receipt.is_none() {
-        pending.workspace_label = workspace_id.is_none().then(|| workspace.clone());
+        pending.workspace_label =
+            (!workspace.eq_ignore_ascii_case(&trust.workspace_id)).then(|| workspace.clone());
         pending.attempted = true;
         if save(&pending_path, &pending).is_err() {
             return Ok(local_failure("revocation_state_unavailable", None, peers));
@@ -479,7 +511,9 @@ fn journal_may_have_attempt(
     // A label alone cannot identify a legacy journal. Inspect all possible matches.
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        let is_operation = path.extension().is_some_and(|ext| ext == "json")
+        let is_operation = path
+            .extension()
+            .is_some_and(|ext| ext == "json" || ext == "lock")
             && path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -487,10 +521,21 @@ fn journal_may_have_attempt(
                     stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
                 });
         if is_operation {
+            let _lock = operation_lock(&path.with_extension("lock"))?;
+            if path.extension().is_some_and(|ext| ext == "lock") {
+                // A writer takes the lock before creating its first journal entry.
+                continue;
+            }
             let pending = read_private_json::<Pending>(&path)?;
+            // With a known server but no workspace UUID, a completed receipt cannot
+            // identify this operation. An outstanding attempt still makes it uncertain.
+            let uncertain = match &pending.receipt {
+                Some(_) => scope.is_none(),
+                None => pending.attempted,
+            };
             if scope.is_none_or(|(url, _)| pending.origin == url)
                 && pending.body == body
-                && (pending.attempted || pending.receipt.is_some())
+                && uncertain
             {
                 return Ok(true);
             }
