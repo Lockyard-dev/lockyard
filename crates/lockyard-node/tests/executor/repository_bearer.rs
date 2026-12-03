@@ -53,6 +53,7 @@ elif args[1] == 'run':
         os.environ.update(HOME=str(root), GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
         image = next(i for i, arg in enumerate(args) if arg.startswith('sha256:') or '@sha256:' in arg)
         os.execve(entrypoint, ['git'] + args[image + 1:], os.environ)
+    (root / 'workload-started').touch()
     envfile = pathlib.Path(args[args.index('--env-file') + 1])
     assert envfile == pathlib.Path.cwd() / 'runtime-secrets' / '.environment'
     assert any(arg.endswith('dst=/run/lockyard-secrets,readonly') for arg in args)
@@ -200,6 +201,7 @@ fn wait_for_marker(executor: &Executor, request: &JobSpec, marker: &Path) -> Job
 
 fn assert_no_runtime_bearer(root: &Path, job: &Path, record: &JobRecord) {
     assert_eq!(record.pid, None);
+    assert!(!root.join("workload-started").exists());
     assert!(
         !root.join("authorization-count").exists(),
         "expected zero Authorization headers"
@@ -349,9 +351,9 @@ fn cancellation_after_worktree_keeps_bearer_off_disk() {
 }
 
 #[test]
-fn timeout_after_worktree_keeps_bearer_off_disk() {
+fn cloud_job_succeeds_after_worktree_delay() {
     isolated(
-        "repository_bearer::timeout_after_worktree_keeps_bearer_off_disk",
+        "repository_bearer::cloud_job_succeeds_after_worktree_delay",
         |root| {
             let (config, _) = cloud_fixture(root, WORKSPACE);
             fs::write(root.join("pause-hash-object"), "").unwrap();
@@ -360,21 +362,29 @@ fn timeout_after_worktree_keeps_bearer_off_disk() {
             assert_eq!(starting.state, JobState::Starting);
             assert!(starting.worktree.is_some());
 
-            // Keep post-checkout setup blocked for longer than the entire setup budget.
+            // Keep post-checkout setup blocked past the worktree's one-second budget.
             thread::sleep(Duration::from_millis(1200));
+            let secrets = job.join("runtime-secrets");
+            assert!(!secrets.exists());
             fs::write(root.join("release-runtime"), "").unwrap();
             fs::write(root.join("release-hash-object"), "").unwrap();
 
             let record = finished(&executor, &request.id);
             assert_eq!(
                 record.state,
-                JobState::TimedOut,
-                "state={:?}, pid={:?}, runtime invoked={}",
-                record.state,
-                record.pid,
-                root.join("authorization-count").exists()
+                JobState::Succeeded,
+                "error={:?}, patch_error={:?}, workload started={}",
+                record.error_code,
+                record.patch_error,
+                root.join("workload-started").exists()
             );
-            assert_no_runtime_bearer(root, &job, &record);
+            assert_eq!(record.exit_code, Some(0));
+            assert!(root.join("workload-started").exists());
+            assert_eq!(
+                fs::read_to_string(root.join("authorization-count")).unwrap(),
+                "1"
+            );
+            assert!(!secrets.exists());
         },
     );
 }

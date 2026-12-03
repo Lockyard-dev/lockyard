@@ -41,7 +41,6 @@ impl Executor {
         &self,
         id: &str,
         cancel: &AtomicBool,
-        setup_deadline: Instant,
         job_dir: &Path,
         command: &mut Command,
     ) -> Result<Option<(std::process::Child, bool)>> {
@@ -63,9 +62,6 @@ impl Executor {
             persist(&self.inner.config.state_dir, &entry.record)?;
             self.inner.worker_signal.notify();
             return Ok(None);
-        }
-        if Instant::now() >= setup_deadline {
-            return Err(ExecutorError("setup_timed_out"));
         }
         let child = command
             .spawn()
@@ -330,13 +326,13 @@ impl Executor {
             setup.process_group(0);
         }
         let mut setup = setup.spawn().map_err(io_error)?;
-        let timeout = Duration::from_secs(
+        let setup_started = Instant::now();
+        let setup_timeout = Duration::from_secs(
             spec.timeout_seconds
                 .unwrap_or(self.inner.config.limits.max_timeout_seconds),
         );
-        let setup_deadline = Instant::now() + timeout;
         let output = loop {
-            if cancel.load(Ordering::SeqCst) || Instant::now() >= setup_deadline {
+            if cancel.load(Ordering::SeqCst) || setup_started.elapsed() >= setup_timeout {
                 terminate_group(setup.id());
                 let _ = setup.wait();
                 self.update(id, |record| {
@@ -370,9 +366,6 @@ impl Executor {
             })?;
             return Ok(());
         }
-        if Instant::now() >= setup_deadline {
-            return Err(ExecutorError("setup_timed_out"));
-        }
         let name = format!("lockyard-{}-{id}", self.inner.config.node_id);
         self.verify_owner_approval(
             spec,
@@ -400,7 +393,7 @@ impl Executor {
             &job_dir,
             &runner.secrets,
             &protected,
-            setup_deadline.min(Instant::now() + Duration::from_secs(30)),
+            Instant::now() + Duration::from_secs(30).min(setup_timeout),
             &cancel,
         )
         .map_err(|error| {
@@ -512,8 +505,7 @@ impl Executor {
                 .as_deref()
                 .ok_or(ExecutorError("result_revision_unknown"))?,
         )?;
-        let Some((mut child, durable)) =
-            self.commit_launch(id, &cancel, setup_deadline, &job_dir, &mut command)?
+        let Some((mut child, durable)) = self.commit_launch(id, &cancel, &job_dir, &mut command)?
         else {
             return Ok(());
         };
@@ -589,6 +581,10 @@ impl Executor {
             }
         };
         let started = Instant::now();
+        let timeout = Duration::from_secs(
+            spec.timeout_seconds
+                .unwrap_or(self.inner.config.limits.max_timeout_seconds),
+        );
         let mut final_state = JobState::Succeeded;
         let status = loop {
             if cancel.load(Ordering::SeqCst) || started.elapsed() >= timeout {
