@@ -54,33 +54,40 @@ pub(super) fn run_agent(args: AgentArgs, cwd: &Path) -> Result<Output> {
     }
     match args.command {
         None => {
-            let _shutdown = crate::shutdown::Guard::new(cwd)?;
             // An explicit manual target wins; service starts without --root read only the copy.
             // Neither path writes the installed service's settings.
-            let snapshot = if let Some(root) = args.root.as_deref() {
+            let configured_root = std::env::var_os("LOCKYARD_AGENT_ROOT")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
+            let installed_service = args.installed_service;
+            #[cfg(windows)]
+            let installed_service = installed_service || args.service_token_file.is_some();
+            let snapshot = if installed_service {
+                service::load_agent_config()?
+            } else if let Some(root) = args.root.as_deref() {
                 project_snapshot(root)?
+            } else if lockyard_core::paths::find_root(cwd).is_some() {
+                project_snapshot(cwd)?
+            } else if let Some(root) = configured_root {
+                project_snapshot(&root)?
             } else {
-                service::load_agent_config().or_else(|error| {
-                    let project_cwd = std::env::var_os("LOCKYARD_AGENT_ROOT")
-                        .filter(|value| !value.is_empty())
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| cwd.to_path_buf());
-                    if lockyard_core::paths::find_root(&project_cwd).is_none() {
-                        return Err(error);
-                    }
-                    project_snapshot(&project_cwd)
-                })?
+                service::load_agent_config()?
             };
+            let _shutdown = crate::shutdown::Guard::for_project(Path::new(&snapshot.project_root))?;
             let url = snapshot.url;
             let workspace = snapshot.workspace;
             open::trusted_url(&url)?;
             let session = crate::env_agent().unwrap_or_default();
             #[cfg(unix)]
-            let client = Client::for_session(&url, &session, None)?;
+            let client = Client::for_session(&url, &workspace, &session, None)?;
             #[cfg(windows)]
             let client = match args.service_token_file.as_deref() {
-                Some(path) => Client::new(&url, service::read_service_token(path)?)?,
-                None => Client::for_session(&url, &session, None)?,
+                Some(path) => {
+                    let token = service::read_service_token(path)?;
+                    lockyard_core::credentials::require_binding(&url, &workspace, token.trim())?;
+                    Client::new(&url, token)?
+                }
+                None => Client::for_session(&url, &workspace, &session, None)?,
             };
             let actor = open::credential_actor(&client, Duration::from_millis(500));
             let product = actor
@@ -133,18 +140,36 @@ pub(super) fn run_agent(args: AgentArgs, cwd: &Path) -> Result<Output> {
                     output(&json!({"unit": shown}), format!("removed {shown}"))
                 }
                 AgentCommand::Status => {
+                    let target = if args.root.is_some()
+                        || lockyard_core::paths::find_root(&project_cwd).is_some()
+                    {
+                        Some(project_snapshot(&project_cwd)?)
+                    } else {
+                        service::load_agent_config().ok()
+                    };
                     let installed = service::installed()?;
                     #[cfg(unix)]
                     let socket = agent::socket_path();
                     #[cfg(windows)]
                     let socket = {
-                        let snapshot = status_snapshot(&project_cwd)?;
+                        let snapshot = target.as_ref().ok_or(Error::NoProject)?;
                         agent::socket_path_for(&snapshot.url, &snapshot.workspace)
                     };
                     let stale = service::load_agent_config()
                         .ok()
                         .filter(service::agent_config_stale);
-                    match AgentSocket::status(&socket, Duration::from_secs(1)) {
+                    match AgentSocket::status(&socket, Duration::from_secs(1)).and_then(|status| {
+                        if target.as_ref().is_none_or(|target| {
+                            status.url.trim_end_matches('/') == target.url.trim_end_matches('/')
+                                && status.workspace == target.workspace
+                        }) {
+                            Ok(status)
+                        } else {
+                            Err(std::io::Error::other(
+                                "agent serves a different server or workspace",
+                            ))
+                        }
+                    }) {
                         Ok(status) => {
                             let age = status
                                 .view_age_ms
@@ -222,9 +247,9 @@ fn project_snapshot(cwd: &Path) -> Result<agent::service::AgentServiceConfig> {
     })
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn status_snapshot(cwd: &Path) -> Result<agent::service::AgentServiceConfig> {
-    agent::service::load_agent_config().or_else(|_| project_snapshot(cwd))
+    project_snapshot(cwd).or_else(|_| agent::service::load_agent_config())
 }
 
 #[cfg(all(test, windows))]

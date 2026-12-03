@@ -329,7 +329,7 @@ pub fn toml_table_set(current: &str, header: &str, body: &[String]) -> String {
     text
 }
 
-/// Updates Codex's managed command, arguments and marker while keeping its other settings.
+/// Updates Codex's global command and arguments while keeping its other settings.
 pub fn codex_mcp_set(current: &str, header: &str, body: &[String]) -> Result<String> {
     use toml_edit::DocumentMut;
     let mut document: DocumentMut = current.parse().map_err(|_| {
@@ -369,33 +369,52 @@ pub fn codex_mcp_set(current: &str, header: &str, body: &[String]) -> Result<Str
             server.insert(name, value.clone());
         }
     }
-    clear_codex_marker(server);
+    clear_codex_project_settings(server);
     Ok(document.to_string())
 }
 
-pub fn codex_without_claude_marker(document: &mut toml_edit::DocumentMut) -> bool {
+pub fn clear_global_codex_project_settings(document: &mut toml_edit::DocumentMut) -> bool {
     document
         .get_mut("mcp_servers")
         .and_then(toml_edit::Item::as_table_like_mut)
         .and_then(|servers| servers.get_mut("lockyard"))
         .and_then(toml_edit::Item::as_table_like_mut)
-        .is_some_and(clear_codex_marker)
+        .is_some_and(clear_codex_project_settings)
 }
 
-fn clear_codex_marker(server: &mut dyn toml_edit::TableLike) -> bool {
-    let removed_env = server
+fn clear_codex_project_settings(server: &mut dyn toml_edit::TableLike) -> bool {
+    let project_env = |name: &str| {
+        name.starts_with("LOCKYARD_")
+            || matches!(
+                name,
+                "XDG_CONFIG_HOME" | "XDG_STATE_HOME" | "XDG_RUNTIME_DIR"
+            )
+    };
+    let mut changed = server.remove("cwd").is_some();
+    if let Some(env) = server
         .get_mut("env")
         .and_then(toml_edit::Item::as_table_like_mut)
-        .is_some_and(|env| env.remove(CLAUDE_MCP_MARKER).is_some());
-    let removed_forwarded = server
+    {
+        let keys: Vec<_> = env.iter().map(|(name, _)| name.to_owned()).collect();
+        for key in keys.iter().filter(|name| project_env(name)) {
+            changed |= env.remove(key).is_some();
+        }
+        if env.is_empty() && !keys.is_empty() {
+            server.remove("env");
+        }
+    }
+    if let Some(vars) = server
         .get_mut("env_vars")
         .and_then(toml_edit::Item::as_array_mut)
-        .is_some_and(|vars| {
-            let before = vars.len();
-            vars.retain(|name| name.as_str() != Some(CLAUDE_MCP_MARKER));
-            vars.len() != before
-        });
-    removed_env || removed_forwarded
+    {
+        let before = vars.len();
+        vars.retain(|name| !name.as_str().is_some_and(project_env));
+        changed |= vars.len() != before;
+        if vars.is_empty() && before != 0 {
+            server.remove("env_vars");
+        }
+    }
+    changed
 }
 
 pub fn codex_mcp_remove(current: &str, header: &str) -> Result<Option<String>> {

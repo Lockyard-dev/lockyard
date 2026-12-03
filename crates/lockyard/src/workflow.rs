@@ -326,6 +326,7 @@ pub fn run_with_source(
         Some(lockyard_cloud_client::credential_fingerprint(
             &lockyard_core::config::Config::token_for_session(
                 config.url.as_deref().unwrap_or(""),
+                config.workspace.as_deref().unwrap_or(""),
                 agent,
             )?,
         ))

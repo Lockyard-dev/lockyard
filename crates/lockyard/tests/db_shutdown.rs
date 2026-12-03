@@ -276,10 +276,13 @@ fn agent_sigterm_stops_workers_and_checkpoints_existing_project_database() {
         format!("mode = \"cloud\"\nurl = \"{url}\"\nworkspace = \"test\"\n"),
     )
     .unwrap();
+    let bindings = private.path().join("bindings.toml");
+    lockyard_core::credentials::bind_in(&bindings, &url, "test", "shutdown-test-token").unwrap();
     let mut process = Process(
         command(project.path())
             .env("LOCKYARD_URL", &url)
             .env("LOCKYARD_TOKEN", "shutdown-test-token")
+            .env("LOCKYARD_CREDENTIALS", &bindings)
             .env("XDG_RUNTIME_DIR", private.path().join("run"))
             .env("XDG_STATE_HOME", private.path().join("state"))
             .env("XDG_CONFIG_HOME", private.path().join("config"))

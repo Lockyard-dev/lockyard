@@ -171,6 +171,9 @@ impl Project {
         // removed. Without SystemRoot (and friends) ureq fails with WSAEPROVIDERFAILEDINIT
         // (os error 10106) before it can reach the loopback fixture. Neighboring MCP tests that
         // pass on Windows (mcp_json.rs) never call env_clear and therefore keep those vars.
+        let bindings = self.runtime.path().join("bindings.toml");
+        lockyard_core::credentials::bind_in(&bindings, &server.url, "team", "synthetic-test-token")
+            .unwrap();
         let mut command = Command::new(
             std::env::var_os("LOCKYARD_TEST_BINARY")
                 .unwrap_or_else(|| env!("CARGO_BIN_EXE_lockyard").into()),
@@ -185,6 +188,7 @@ impl Project {
             .env("XDG_CONFIG_HOME", self.runtime.path().join("config"))
             .env("LOCKYARD_URL", &server.url)
             .env("LOCKYARD_TOKEN", "synthetic-test-token")
+            .env("LOCKYARD_CREDENTIALS", &bindings)
             .env("LOCKYARD_AGENT", "test-worker");
         #[cfg(windows)]
         {
@@ -644,6 +648,9 @@ fn old_daemon_zone_wait_free_uses_direct_checks_without_sse() {
         serde_json::to_writer(&mut stream, &reply).unwrap();
         stream.write_all(b"\n").unwrap();
     });
+    let bindings = project.runtime.path().join("bindings.toml");
+    lockyard_core::credentials::bind_in(&bindings, &server.url, "team", "synthetic-test-token")
+        .unwrap();
     let out = Command::new(
         std::env::var_os("LOCKYARD_TEST_BINARY")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_lockyard").into()),
@@ -656,6 +663,7 @@ fn old_daemon_zone_wait_free_uses_direct_checks_without_sse() {
     .env("XDG_CONFIG_HOME", project.runtime.path().join("config"))
     .env("LOCKYARD_URL", &server.url)
     .env("LOCKYARD_TOKEN", "synthetic-test-token")
+    .env("LOCKYARD_CREDENTIALS", &bindings)
     .env("LOCKYARD_AGENT", "test-worker")
     .output()
     .unwrap();

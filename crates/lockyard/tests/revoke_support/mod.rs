@@ -344,10 +344,13 @@ pub fn invoke_with_node_config(
     mcp_surface: Option<&str>,
     node_config: Option<&std::path::Path>,
 ) -> (i32, Value) {
+    let bindings = root.join("bindings.toml");
+    lockyard_core::credentials::bind_in(&bindings, url, "team", "fixture-token").unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_lockyard"));
     cmd.current_dir(root)
         .env("LOCKYARD_URL", url)
         .env("LOCKYARD_TOKEN", "fixture-token")
+        .env("LOCKYARD_CREDENTIALS", &bindings)
         .env("XDG_STATE_HOME", root.join("private-command-state"))
         .env_remove("LOCKYARD_REQUIRE_E2EE")
         .env_remove("LOCKYARD_E2EE_WORKSPACE_ID")

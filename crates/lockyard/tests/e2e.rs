@@ -77,14 +77,8 @@ struct Machine {
 impl Machine {
     fn new(url: &str) -> Self {
         // A socket path is limited to about 100 bytes, so this cannot sit in a long temp folder.
-        let runtime = tempfile::Builder::new()
-            .prefix("ly")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let project = tempfile::Builder::new()
-            .prefix("ly")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let runtime = tempfile::Builder::new().prefix("ly").tempdir().unwrap();
+        let project = tempfile::Builder::new().prefix("ly").tempdir().unwrap();
         fs::create_dir_all(project.path().join(".lockyard")).unwrap();
         fs::write(
             project.path().join(".lockyard/config.toml"),
@@ -116,7 +110,11 @@ impl Machine {
             .env("LOCKYARD_URL", &self.url)
             .stdin(Stdio::null());
         if let Some(token) = token {
-            command.env("LOCKYARD_TOKEN", token);
+            let bindings = run.join("bindings.toml");
+            lockyard_core::credentials::bind_in(&bindings, &self.url, "e2e", token).unwrap();
+            command
+                .env("LOCKYARD_TOKEN", token)
+                .env("LOCKYARD_CREDENTIALS", bindings);
         }
         command
     }

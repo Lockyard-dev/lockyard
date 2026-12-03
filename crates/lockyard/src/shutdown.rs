@@ -33,11 +33,18 @@ unsafe extern "system" fn console_request(event: u32) -> i32 {
 /// Declare before worker/runtime/store owners: they must stop before its final checkpoint.
 pub(crate) struct Guard {
     cwd: PathBuf,
+    exact_project: bool,
     #[cfg(unix)]
     previous: [(libc::c_int, libc::sigaction); 2],
 }
 
 impl Guard {
+    pub(crate) fn for_project(root: &Path) -> io::Result<Self> {
+        let mut guard = Self::new(root)?;
+        guard.exact_project = true;
+        Ok(guard)
+    }
+
     pub(crate) fn new(cwd: &Path) -> io::Result<Self> {
         REQUESTED.store(false, Ordering::Relaxed);
         #[cfg(unix)]
@@ -59,6 +66,7 @@ impl Guard {
             }
             Ok(Self {
                 cwd: cwd.to_path_buf(),
+                exact_project: false,
                 previous: [(libc::SIGINT, interrupt), (libc::SIGTERM, terminate)],
             })
         }
@@ -67,6 +75,7 @@ impl Guard {
             lockyard_core::windows::console_handler(console_request, true)?;
             Ok(Self {
                 cwd: cwd.to_path_buf(),
+                exact_project: false,
             })
         }
     }
@@ -76,7 +85,12 @@ impl Drop for Guard {
     fn drop(&mut self) {
         #[cfg(windows)]
         let _ = lockyard_core::windows::console_handler(console_request, false);
-        if let Err(error) = lockyard_core::Store::checkpoint_on_shutdown(&self.cwd) {
+        let checkpoint = if self.exact_project {
+            lockyard_core::Store::checkpoint_project_on_shutdown(&self.cwd)
+        } else {
+            lockyard_core::Store::checkpoint_on_shutdown(&self.cwd)
+        };
+        if let Err(error) = checkpoint {
             eprintln!(
                 "lockyard shutdown: WAL checkpoint incomplete; retain database sidecars: {error}"
             );

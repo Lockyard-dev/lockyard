@@ -66,10 +66,12 @@ pub(super) enum PresenceCommand {
 
 #[derive(Args)]
 pub(super) struct AgentArgs {
-    /// Project root with `.lockyard/` for `agent install` / status helpers. The long-running
-    /// service ignores this and reads `agent-config.toml` instead (LY-0007).
+    /// Select the project root with `.lockyard/` for a manual agent or its helpers.
     #[arg(long)]
     pub(super) root: Option<PathBuf>,
+    /// Loaded by service managers so their working directory cannot select a project.
+    #[arg(long, hide = true, conflicts_with = "root")]
+    pub(super) installed_service: bool,
     /// Private credential reference used by the native Windows scheduled task.
     #[cfg(windows)]
     #[arg(long, hide = true)]
@@ -125,6 +127,18 @@ pub(super) enum CloudCommand {
     DrainStatus { id: String },
     /// Trust a server URL before sending a user token to it.
     Trust { url: String },
+    /// Locally bind an existing key to this project's configured server and workspace.
+    BindKey {
+        #[arg(
+            long,
+            conflicts_with = "environment",
+            required_unless_present = "environment"
+        )]
+        file: Option<PathBuf>,
+        /// Read the key from LOCKYARD_TOKEN without putting it on the command line.
+        #[arg(long)]
+        environment: bool,
+    },
     /// Sign in to a cloud workspace from the browser and store the token for this machine.
     Login {
         /// The server to sign in to. Taken from this project's config when left out.
@@ -134,9 +148,9 @@ pub(super) enum CloudCommand {
         #[arg(long)]
         no_browser: bool,
     },
-    /// Forget the token stored for a server on this machine.
+    /// Forget the login stored for this project on this machine.
     Logout {
-        /// The server to forget. Taken from this project's config when left out.
+        /// Forget every login for this server.
         #[arg(long)]
         url: Option<String>,
     },

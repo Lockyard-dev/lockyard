@@ -101,21 +101,6 @@ pub(crate) fn trusted_url(url: &str) -> Result<()> {
     )))
 }
 
-/// An optional local JSON map associates replica IDs with their origins. Both
-/// mapped origins and server-supplied URLs must be trusted independently.
-pub(crate) fn trusted_drain_replica(id: Option<&str>, hint: Option<&str>) -> Option<String> {
-    if let Some(url) = hint.filter(|url| trusted_url(url).is_ok()) {
-        return Some(url.to_owned());
-    }
-    let id = id?;
-    let origins = std::env::var("LOCKYARD_DRAIN_REPLICAS").ok()?;
-    let origins: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(&origins).ok()?;
-    origins.into_iter().find_map(|(key, url)| {
-        (key.eq_ignore_ascii_case(id) && trusted_url(&url).is_ok()).then_some(url)
-    })
-}
-
 fn trusted_file() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
         Some(path) if !path.is_empty() => PathBuf::from(path),
@@ -201,6 +186,8 @@ pub fn open_zone_wait(cwd: &Path, agent: Option<&str>) -> Result<Opened> {
         return open(cwd, agent);
     }
     let (url, workspace) = endpoint(&config)?;
+    let session = agent.unwrap_or(ANONYMOUS);
+    lockyard_core::config::optional_session_token(&url, &workspace, session)?;
     let status = crate::agent::socket::AgentSocket::status(
         &crate::agent::socket_path_for(&url, &workspace),
         std::time::Duration::from_millis(500),
@@ -216,8 +203,7 @@ pub fn open_zone_wait(cwd: &Path, agent: Option<&str>) -> Result<Opened> {
         if status.wait_zone_free_v1 && !forced_direct {
             return open(cwd, agent);
         }
-        let session = agent.unwrap_or(ANONYMOUS);
-        let client = direct_client_for_session(&url, session)?
+        let client = direct_client_for_session(&url, &workspace, session)?
             .configure_content_encryption(session)?
             .reconcile_pending_on_startup()?;
         let backend = CloudBackend::new(
@@ -268,8 +254,9 @@ pub(crate) fn status_read(
         return Ok((root, false, read, open_mail));
     }
     let (url, workspace) = endpoint(&config)?;
-    let automatic_claude = lockyard_core::config::token_source_for(&url, session)? == "claude";
-    let token = lockyard_core::config::optional_session_token(&url, session)?;
+    let automatic_claude =
+        lockyard_core::config::token_source_for(&url, &workspace, session)? == "claude";
+    let token = lockyard_core::config::optional_session_token(&url, &workspace, session)?;
     let credential = token
         .as_deref()
         .map(crate::agent::socket::CallerCredential::from_token);
@@ -320,7 +307,7 @@ pub(crate) fn status_read(
         ));
     }
     trusted_url(&url)?;
-    let mut client = Client::for_session(&url, session, Some(left()))?;
+    let mut client = Client::for_session(&url, &workspace, session, Some(left()))?;
     if let Ok(root) = pending_journal_root() {
         client = client.with_status_protocol_cache_at(root);
     }
@@ -354,9 +341,14 @@ fn status_agent_budget(left: std::time::Duration) -> std::time::Duration {
     (left / 4).min(std::time::Duration::from_millis(1500))
 }
 
-fn direct(url: &str, session: &str, repository: Option<&str>) -> Result<Box<dyn Backend>> {
+fn direct(
+    url: &str,
+    workspace: &str,
+    session: &str,
+    repository: Option<&str>,
+) -> Result<Box<dyn Backend>> {
     trusted_url(url)?;
-    let client = journal_client(Client::for_session(url, session, None)?)?
+    let client = journal_client(Client::for_session(url, workspace, session, None)?)?
         .configure_content_encryption(session)?
         .reconcile_pending_on_startup()?;
     Ok(Box::new(CloudBackend::new(
@@ -368,7 +360,6 @@ fn direct(url: &str, session: &str, repository: Option<&str>) -> Result<Box<dyn 
 /// Freeze wire writes privately before the network so a process restart cannot re-encrypt a pending key.
 pub(crate) fn journal_client(client: Client) -> Result<Client> {
     Ok(client
-        .with_trusted_replica(trusted_drain_replica)
         .with_pending_encryption_policy()
         .load_pending_journal(pending_journal_root()?)?)
 }
@@ -393,13 +384,21 @@ pub(crate) fn pending_journal_root() -> Result<PathBuf> {
 }
 
 /// A trusted direct client for workspace administration commands.
-pub(crate) fn direct_client(url: &str) -> Result<Client> {
-    direct_client_for_session(url, crate::env_agent().as_deref().unwrap_or(ANONYMOUS))
+pub(crate) fn direct_client(url: &str, workspace: &str) -> Result<Client> {
+    direct_client_for_session(
+        url,
+        workspace,
+        crate::env_agent().as_deref().unwrap_or(ANONYMOUS),
+    )
 }
 
-pub(crate) fn direct_client_for_session(url: &str, session: &str) -> Result<Client> {
+pub(crate) fn direct_client_for_session(
+    url: &str,
+    workspace: &str,
+    session: &str,
+) -> Result<Client> {
     trusted_url(url)?;
-    journal_client(Client::for_session(url, session, None)?)
+    journal_client(Client::for_session(url, workspace, session, None)?)
 }
 
 fn cloud(config: &Config, session: &str) -> Result<Box<dyn Backend>> {
@@ -413,10 +412,11 @@ fn cloud(config: &Config, session: &str) -> Result<Box<dyn Backend>> {
     if std::env::var_os("LOCKYARD_REQUIRE_E2EE").is_some()
         || std::env::var_os("LOCKYARD_E2EE_WORKSPACE_ID").is_some()
     {
-        return direct(&url, session, config.repository.as_deref());
+        return direct(&url, &workspace, session, config.repository.as_deref());
     }
-    let automatic_claude = lockyard_core::config::token_source_for(&url, session)? == "claude";
-    let token = lockyard_core::config::optional_session_token(&url, session)?;
+    let automatic_claude =
+        lockyard_core::config::token_source_for(&url, &workspace, session)? == "claude";
+    let token = lockyard_core::config::optional_session_token(&url, &workspace, session)?;
     let credential = token.as_deref().map(CallerCredential::from_token);
     match AgentSocket::connect_for_credential(
         &crate::agent::socket_path_for(&url, &workspace),
@@ -432,15 +432,15 @@ fn cloud(config: &Config, session: &str) -> Result<Box<dyn Backend>> {
             )?,
             session,
         ))),
-        _ => direct(&url, session, config.repository.as_deref()),
+        _ => direct(&url, &workspace, session, config.repository.as_deref()),
     }
 }
 
 pub(crate) fn session_key_warning(cwd: &Path, session: &str) -> Option<&'static str> {
     let root = find_root(cwd)?;
     let config = Config::load(&root).ok()?;
-    let url = config.url?;
-    lockyard_core::session_key::take_warning(&url, session)
+    let (url, workspace) = endpoint(&config).ok()?;
+    lockyard_core::session_key::take_warning(&url, &workspace, session)
         .ok()
         .flatten()
 }
@@ -457,8 +457,12 @@ pub(crate) fn credential_actor(
     client.call(&call).ok()
 }
 
-pub(crate) fn default_token_role(url: &str, budget: std::time::Duration) -> Option<String> {
-    let token = lockyard_core::config::default_agent_token().ok()??;
+pub(crate) fn default_token_role(
+    url: &str,
+    workspace: &str,
+    budget: std::time::Duration,
+) -> Option<String> {
+    let token = lockyard_core::config::default_agent_token(url, workspace).ok()??;
     if token.trim().is_empty() || budget.is_zero() {
         return None;
     }

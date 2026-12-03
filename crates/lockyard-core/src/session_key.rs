@@ -1,6 +1,6 @@
 // Copyright 2026 The Lockyard Authors. Licensed under the Apache License, Version 2.0.
 
-//! A sticky downgrade for one server/session. No credentials are persisted here.
+//! A sticky downgrade for one server/workspace/session. No credentials are persisted here.
 
 use crate::{Error, Result};
 use std::collections::HashSet;
@@ -17,11 +17,12 @@ fn cache() -> &'static Mutex<HashSet<PathBuf>> {
     FALLBACKS.get_or_init(Mutex::default)
 }
 
-fn identity(url: &str, session: &str) -> String {
-    serde_json::to_string(&(url.trim_end_matches('/'), session)).expect("string pair")
+fn identity(url: &str, workspace: &str, session: &str) -> String {
+    serde_json::to_string(&(url.trim_end_matches('/'), workspace, session))
+        .expect("scope and session")
 }
 
-fn path(url: &str, session: &str) -> Result<PathBuf> {
+fn path(url: &str, workspace: &str, session: &str) -> Result<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
@@ -34,7 +35,7 @@ fn path(url: &str, session: &str) -> Result<PathBuf> {
         base.ok_or_else(|| Error::Invalid("private state directory is unavailable".into()))?;
     // Same stable FNV naming as the Windows agent socket; verify the full identity on read.
     let mut hash = 0xcbf29ce484222325u64;
-    for byte in identity(url, session).bytes() {
+    for byte in identity(url, workspace, session).bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
@@ -64,11 +65,11 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn is_fallback(url: &str, session: &str) -> Result<bool> {
+pub fn is_fallback(url: &str, workspace: &str, session: &str) -> Result<bool> {
     if url.is_empty() || session.is_empty() {
         return Ok(false);
     }
-    let path = path(url, session)?;
+    let path = path(url, workspace, session)?;
     if cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -81,7 +82,7 @@ pub fn is_fallback(url: &str, session: &str) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    if contents != identity(url, session) {
+    if contents != identity(url, workspace, session) {
         return Err(Error::Invalid("session key state identity mismatch".into()));
     }
     cache()
@@ -92,10 +93,10 @@ pub fn is_fallback(url: &str, session: &str) -> Result<bool> {
 }
 
 /// Publish before retrying, so other entry points and service starts see the same choice.
-pub fn remember_fallback(url: &str, session: &str) -> Result<()> {
-    let path = path(url, session)?;
+pub fn remember_fallback(url: &str, workspace: &str, session: &str) -> Result<()> {
+    let path = path(url, workspace, session)?;
     private_dir(path.parent().expect("state parent"))?;
-    crate::fsio::replace(&path, identity(url, session).as_bytes(), 0o600)?;
+    crate::fsio::replace(&path, identity(url, workspace, session).as_bytes(), 0o600)?;
     cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -104,11 +105,11 @@ pub fn remember_fallback(url: &str, session: &str) -> Result<()> {
 }
 
 /// Atomically take the one warning shared by CLI and MCP processes. Daemons never take it.
-pub fn take_warning(url: &str, session: &str) -> Result<Option<&'static str>> {
-    if std::env::var_os("LOCKYARD_TOKEN_FILE").is_some() || !is_fallback(url, session)? {
+pub fn take_warning(url: &str, workspace: &str, session: &str) -> Result<Option<&'static str>> {
+    if std::env::var_os("LOCKYARD_TOKEN_FILE").is_some() || !is_fallback(url, workspace, session)? {
         return Ok(None);
     }
-    let path = path(url, session)?.with_extension("warned");
+    let path = path(url, workspace, session)?.with_extension("warned");
     #[cfg(unix)]
     let mut options = fs::OpenOptions::new();
     #[cfg(windows)]
@@ -160,15 +161,18 @@ mod tests {
             std::env::remove_var("LOCKYARD_TOKEN_FILE");
         }
         let url = "https://session-state.test";
-        remember_fallback(url, "old").unwrap();
-        let file = path(url, "old").unwrap();
+        remember_fallback(url, "team", "old").unwrap();
+        let file = path(url, "team", "old").unwrap();
         cache().lock().unwrap().remove(&file);
-        assert!(is_fallback(&format!("{url}/"), "old").unwrap());
-        assert!(!is_fallback(url, "new").unwrap());
-        assert!(!is_fallback("https://another.test", "old").unwrap());
+        assert!(is_fallback(&format!("{url}/"), "team", "old").unwrap());
+        assert!(!is_fallback(url, "team", "new").unwrap());
+        assert!(!is_fallback(url, "other", "old").unwrap());
+        assert!(!is_fallback("https://another.test", "team", "old").unwrap());
         // Concurrent entry points cannot both print the one session warning.
         let threads: Vec<_> = (0..8)
-            .map(|_| std::thread::spawn(move || take_warning(url, "old").unwrap().is_some()))
+            .map(|_| {
+                std::thread::spawn(move || take_warning(url, "team", "old").unwrap().is_some())
+            })
             .collect();
         assert_eq!(
             threads
@@ -194,6 +198,6 @@ mod tests {
             );
         }
         fs::remove_file(&file).unwrap();
-        assert!(is_fallback(url, "old").unwrap());
+        assert!(is_fallback(url, "team", "old").unwrap());
     }
 }

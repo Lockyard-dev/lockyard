@@ -5,6 +5,11 @@ fn agent_status_prints_macos_permission_hint_for_a_live_service_without_socket()
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let runtime = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".lockyard")).unwrap();
+    std::fs::write(
+        dir.path().join(".lockyard/config.toml"),
+        "mode = 'cloud'\nurl = 'https://fixture.invalid'\nworkspace = 'team'\n",
+    ).unwrap();
     let commands = runtime.path().join("bin");
     std::fs::create_dir(&commands).unwrap();
     let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
@@ -282,7 +287,6 @@ fn cli_without_env_uses_the_same_project_mcp_token_file() {
         .env("LOCKYARD_AGENT", "alice")
         .env_remove("LOCKYARD_TOKEN")
         .env_remove("LOCKYARD_TOKEN_FILE")
-        .env("LOCKYARD_CREDENTIALS", runtime.path().join("missing"))
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");

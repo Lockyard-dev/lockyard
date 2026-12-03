@@ -492,10 +492,13 @@ fn setup_marker_is_claude_only_and_user_env_survives() {
 [mcp_servers.lockyard]
 command = "lockyard"
 args = ["mcp"]
-env_vars = ["USER_EXPORTED", "LOCKYARD_CLAUDE_MCP"]
+cwd = "/fixture/project-a"
+env_vars = ["USER_EXPORTED", "LOCKYARD_CLAUDE_MCP", "LOCKYARD_URL", "XDG_CONFIG_HOME"]
 [mcp_servers.lockyard.env]
 USER_ENV = "kept"
 LOCKYARD_CLAUDE_MCP = "stale"
+LOCKYARD_WORKSPACE = "foreign"
+LOCKYARD_TOKEN_FILE = "/fixture/project-a/key"
 "#,
             )
             .unwrap();
@@ -509,6 +512,9 @@ LOCKYARD_CLAUDE_MCP = "stale"
             let server = &doc["mcp_servers"]["lockyard"];
             assert_eq!(server["env"]["USER_ENV"].as_str(), Some("kept"));
             assert_eq!(server["env_vars"][0].as_str(), Some("USER_EXPORTED"));
+            assert_eq!(server["env_vars"].as_array().unwrap().len(), 1);
+            assert_eq!(server["env"].as_table().unwrap().len(), 1);
+            assert!(server.get("cwd").is_none());
         }
         if matches!(mcp, McpSite::Json(_)) {
             let value: Value = serde_json::from_str(&written).unwrap();

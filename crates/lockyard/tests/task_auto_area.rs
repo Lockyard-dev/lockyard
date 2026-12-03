@@ -74,9 +74,6 @@ impl Server {
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {
         // A fresh private runtime also prevents attaching to an existing agent process or journal.
-        #[cfg(unix)]
-        let runtime = tempfile::tempdir_in("/tmp").unwrap();
-        #[cfg(not(unix))]
         let runtime = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
@@ -84,6 +81,14 @@ impl Server {
             std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700))
                 .unwrap();
         }
+        let bindings = runtime.path().join("bindings.toml");
+        lockyard_core::credentials::bind_in(
+            &bindings,
+            &self.url,
+            "auto-area-test",
+            "isolated-test-token",
+        )
+        .unwrap();
         Command::new(
             std::env::var_os("LOCKYARD_TEST_BINARY")
                 .unwrap_or_else(|| env!("CARGO_BIN_EXE_lockyard").into()),
@@ -92,6 +97,7 @@ impl Server {
         .args(args)
         .env("LOCKYARD_AGENT", "lead")
         .env("LOCKYARD_TOKEN", "isolated-test-token")
+        .env("LOCKYARD_CREDENTIALS", &bindings)
         .env("LOCKYARD_URL", &self.url)
         .env("XDG_RUNTIME_DIR", runtime.path())
         .env("XDG_CONFIG_HOME", runtime.path().join("config"))

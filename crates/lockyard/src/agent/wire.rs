@@ -134,6 +134,8 @@ impl std::fmt::Debug for CredentialProof {
 pub struct Envelope {
     pub workspace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_token_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_proof: Option<CredentialProof>,
@@ -158,6 +160,8 @@ pub enum Source {
 /// State of the process, for `lockyard agent status`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentStatus {
+    #[serde(default)]
+    pub project_key_binding_v1: bool,
     #[serde(default)]
     pub mail_push_v1: bool,
     #[serde(default)]
@@ -315,6 +319,7 @@ mod tests {
     fn a_request_is_one_flat_object() {
         let envelope = Envelope {
             workspace: "w".into(),
+            url: None,
             expected_token_id: None,
             credential_proof: None,
             delegated: false,
@@ -333,6 +338,7 @@ mod tests {
     fn a_zone_snapshot_request_uses_the_additive_socket_shape() {
         let request = Envelope {
             workspace: "w".into(),
+            url: None,
             expected_token_id: None,
             credential_proof: None,
             delegated: false,
@@ -369,6 +375,7 @@ mod tests {
     fn status_request_and_capability_are_additive_for_old_daemons() {
         let request = Envelope {
             workspace: "w".into(),
+            url: None,
             expected_token_id: None,
             credential_proof: None,
             delegated: false,

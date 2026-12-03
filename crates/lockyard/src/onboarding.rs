@@ -174,10 +174,7 @@ fn specs(root: &Path, client: &str, home: &Path, codex_home: Option<&Path>) -> R
                 None => canonical_base(home)?.join(".codex"),
             }
             .join("config.toml"),
-            entries: vec![entry(
-                &["mcp_servers", "lockyard"],
-                json!({"command":"lockyard", "args":["mcp"], "env_vars":["LOCKYARD_AGENT", "LOCKYARD_URL", "LOCKYARD_TOKEN_FILE", "LOCKYARD_TOKEN", "LOCKYARD_NODE_CONFIG", "XDG_CONFIG_HOME", "LOCKYARD_REQUIRE_E2EE", "LOCKYARD_E2EE_WORKSPACE_ID"]}),
-            )],
+            entries: vec![codex_entry()],
             toml: true,
             json_mcp: None,
         }]),
@@ -329,12 +326,12 @@ fn insert_entry(value: &mut Value, item: &Entry) -> Result<bool> {
     Ok(true)
 }
 
-const LEGACY_TOML_BLOCK: &str = "# BEGIN LOCKYARD MANAGED MCP\n[mcp_servers.lockyard]\ncommand = \"lockyard\"\nargs = [\"mcp\"]\n# END LOCKYARD MANAGED MCP\n";
+const TOML_BLOCK: &str = "# BEGIN LOCKYARD MANAGED MCP\n[mcp_servers.lockyard]\ncommand = \"lockyard\"\nargs = [\"mcp\"]\n# END LOCKYARD MANAGED MCP\n";
 const AGENT_ONLY_TOML_BLOCK: &str = "# BEGIN LOCKYARD MANAGED MCP\n[mcp_servers.lockyard]\ncommand = \"lockyard\"\nargs = [\"mcp\"]\nenv_vars = [\"LOCKYARD_AGENT\"]\n# END LOCKYARD MANAGED MCP\n";
 const CLOUD_TOML_BLOCK: &str = "# BEGIN LOCKYARD MANAGED MCP\n[mcp_servers.lockyard]\ncommand = \"lockyard\"\nargs = [\"mcp\"]\nenv_vars = [\"LOCKYARD_AGENT\", \"LOCKYARD_URL\", \"LOCKYARD_TOKEN_FILE\", \"LOCKYARD_TOKEN\"]\n# END LOCKYARD MANAGED MCP\n";
-const TOML_BLOCK: &str = "# BEGIN LOCKYARD MANAGED MCP\n[mcp_servers.lockyard]\ncommand = \"lockyard\"\nargs = [\"mcp\"]\nenv_vars = [\"LOCKYARD_AGENT\", \"LOCKYARD_URL\", \"LOCKYARD_TOKEN_FILE\", \"LOCKYARD_TOKEN\", \"LOCKYARD_NODE_CONFIG\", \"XDG_CONFIG_HOME\", \"LOCKYARD_REQUIRE_E2EE\", \"LOCKYARD_E2EE_WORKSPACE_ID\"]\n# END LOCKYARD MANAGED MCP\n";
+const NODE_TOML_BLOCK: &str = "# BEGIN LOCKYARD MANAGED MCP\n[mcp_servers.lockyard]\ncommand = \"lockyard\"\nargs = [\"mcp\"]\nenv_vars = [\"LOCKYARD_AGENT\", \"LOCKYARD_URL\", \"LOCKYARD_TOKEN_FILE\", \"LOCKYARD_TOKEN\", \"LOCKYARD_NODE_CONFIG\", \"XDG_CONFIG_HOME\", \"LOCKYARD_REQUIRE_E2EE\", \"LOCKYARD_E2EE_WORKSPACE_ID\"]\n# END LOCKYARD MANAGED MCP\n";
 
-fn legacy_codex_entry() -> Entry {
+fn codex_entry() -> Entry {
     entry(
         &["mcp_servers", "lockyard"],
         json!({"command":"lockyard", "args":["mcp"]}),
@@ -343,7 +340,13 @@ fn legacy_codex_entry() -> Entry {
 
 fn legacy_codex_versions() -> [(&'static str, Entry); 3] {
     [
-        (LEGACY_TOML_BLOCK, legacy_codex_entry()),
+        (
+            NODE_TOML_BLOCK,
+            entry(
+                &["mcp_servers", "lockyard"],
+                json!({"command":"lockyard", "args":["mcp"], "env_vars":["LOCKYARD_AGENT", "LOCKYARD_URL", "LOCKYARD_TOKEN_FILE", "LOCKYARD_TOKEN", "LOCKYARD_NODE_CONFIG", "XDG_CONFIG_HOME", "LOCKYARD_REQUIRE_E2EE", "LOCKYARD_E2EE_WORKSPACE_ID"]}),
+            ),
+        ),
         (
             CLOUD_TOML_BLOCK,
             entry(
@@ -443,22 +446,17 @@ fn plan(
     if spec.toml {
         let source = std::str::from_utf8(previous.unwrap_or_default())
             .map_err(|_| invalid("configuration is not UTF-8; preserving it"))?;
-        let mut doc: toml_edit::DocumentMut = source
+        let mut document: toml_edit::DocumentMut = source
             .parse()
             .map_err(|_| invalid("configuration is not valid TOML; preserving it"))?;
-        let mut next = if matches!(action, SetupAction::Apply | SetupAction::Preview)
-            && merge::codex_without_claude_marker(&mut doc)
-        {
-            doc.to_string()
-        } else {
-            source.to_owned()
-        };
-        let parsed: toml::Value = next.parse().map_err(|_| invalid("cannot inspect TOML"))?;
+        let mut next = source.to_owned();
+        let parsed: toml::Value = source.parse().map_err(|_| invalid("cannot inspect TOML"))?;
         let value = serde_json::to_value(parsed).map_err(|_| invalid("cannot inspect TOML"))?;
-        let present = spec
+        let command_present = spec
             .entries
             .iter()
             .all(|item| codex_entry_matches(&value, item));
+        let present = command_present && !merge::clear_global_codex_project_settings(&mut document);
         if action == SetupAction::Check {
             return Ok(Planned {
                 bytes: source.as_bytes().to_vec(),
@@ -511,7 +509,7 @@ fn plan(
                 ownership.toml_block = Some(TOML_BLOCK.into());
                 ownership.entries = spec.entries.clone();
             }
-        } else if action != SetupAction::Remove && !present {
+        } else if action != SetupAction::Remove && !command_present {
             if locate(&value, &spec.entries[0].path).is_some() {
                 return Err(invalid(
                     "a different lockyard server entry exists; preserving it",
@@ -529,9 +527,14 @@ fn plan(
             ownership.toml_block = Some(TOML_BLOCK.into());
             ownership.entries = spec.entries.clone();
         }
-        let _: toml::Value = next
+        let mut document: toml_edit::DocumentMut = next
             .parse()
             .map_err(|_| invalid("merge would produce invalid TOML; no changes made"))?;
+        if action != SetupAction::Remove
+            && merge::clear_global_codex_project_settings(&mut document)
+        {
+            next = document.to_string();
+        }
         return Ok(Planned {
             changed: next.as_bytes() != source.as_bytes(),
             bytes: next.into_bytes(),
@@ -834,12 +837,11 @@ pub fn doctor(cwd: &Path, agent: Option<&str>, client: Option<&str>, smoke: bool
                         &mut checks,
                         "configuration",
                         "ok",
-                        if config.mode == Mode::Local {
-                            "Local mode."
-                        } else {
-                            "Cloud mode."
-                        },
+                        "Project configuration is valid.",
                     );
+                    for (name, source) in project_sources(root, &config, identity.as_deref()) {
+                        check(&mut checks, name, "ok", source);
+                    }
                     if config.mode == Mode::Local {
                         check(
                             &mut checks,
@@ -855,16 +857,21 @@ pub fn doctor(cwd: &Path, agent: Option<&str>, client: Option<&str>, smoke: bool
                         cloud_checks(&mut checks, &config, identity.as_deref());
                         match lockyard_core::config::token_source_for(
                             config.url.as_deref().unwrap_or(""),
+                            config.workspace.as_deref().unwrap_or(""),
                             identity.as_deref().unwrap_or("lockyard-cli"),
                         ) {
                             Ok(source) => check(&mut checks, "selected_key", "ok", source),
-                            Err(error) => {
-                                check(&mut checks, "selected_key", "failed", &error.to_string())
-                            }
+                            Err(_) => check(
+                                &mut checks,
+                                "selected_key",
+                                "failed",
+                                "Selection state is unavailable.",
+                            ),
                         }
                         for (label, mcp) in [("claude_key_cli", false), ("claude_key_mcp", true)] {
                             match lockyard_core::config::claude_key_reason_for(
                                 config.url.as_deref().unwrap_or(""),
+                                config.workspace.as_deref().unwrap_or(""),
                                 identity.as_deref().unwrap_or("lockyard-cli"),
                                 mcp,
                             ) {
@@ -920,6 +927,46 @@ pub fn doctor(cwd: &Path, agent: Option<&str>, client: Option<&str>, smoke: bool
     )
 }
 
+pub(crate) fn project_sources(
+    root: &Path,
+    config: &Config,
+    session: Option<&str>,
+) -> [(&'static str, &'static str); 4] {
+    let (cloud_config, key_file) = match (&config.url, &config.workspace) {
+        (Some(url), Some(workspace)) => (
+            ".lockyard/config.toml",
+            lockyard_core::config::credential_selection(
+                url,
+                workspace,
+                session.unwrap_or("lockyard-cli"),
+            )
+            .0,
+        ),
+        _ => ("not used in local mode", "not used in local mode"),
+    };
+    [
+        ("mode_source", Config::mode_source(root)),
+        ("server_source", cloud_config),
+        ("workspace_source", cloud_config),
+        ("key_file_source", key_file),
+    ]
+}
+
+pub(crate) fn binding_detail(binding: &Result<Option<String>>) -> &'static str {
+    use lockyard_core::credentials::{UNBOUND_KEY, WRONG_PROJECT};
+    match binding {
+        Ok(Some(_)) => "The selected cloud key is bound to this server and workspace.",
+        Ok(None) => {
+            "No cloud key is available. Run `lockyard cloud login` or `lockyard cloud bind-key --file <key-file>`."
+        }
+        Err(Error::Invalid(message)) if message == WRONG_PROJECT => WRONG_PROJECT,
+        Err(Error::Invalid(message)) if message == UNBOUND_KEY => UNBOUND_KEY,
+        Err(_) => {
+            "The selected key or binding store is unavailable. Verify the private file and login settings."
+        }
+    }
+}
+
 fn cloud_checks(checks: &mut Vec<Value>, config: &Config, session: Option<&str>) {
     let (Some(url), Some(workspace)) = (config.url.as_deref(), config.workspace.as_deref()) else {
         return;
@@ -934,7 +981,12 @@ fn cloud_checks(checks: &mut Vec<Value>, config: &Config, session: Option<&str>)
         },
         "The configured URL must be explicitly trusted before credentials are sent.",
     );
-    let token = Config::token_for_session(url, session.unwrap_or("lockyard-cli")).ok();
+    let binding = lockyard_core::config::optional_session_token(
+        url,
+        workspace,
+        session.unwrap_or("lockyard-cli"),
+    );
+    let token = binding.as_ref().ok().and_then(|token| token.as_deref());
     if lockyard_core::config::default_token_file().is_some_and(|path| path.exists()) {
         // These doctor variants are offline: opaque keys cannot reveal their role.
         // Always show the storage rule instead of silently accepting a lead/owner key
@@ -950,9 +1002,9 @@ fn cloud_checks(checks: &mut Vec<Value>, config: &Config, session: Option<&str>)
         checks,
         "credential_binding",
         if token.is_some() { "ok" } else { "failed" },
-        "A non-empty credential binding or private token file is required. Values are never printed; remote authorization is not tested by doctor.",
+        binding_detail(&binding),
     );
-    {
+    if binding.is_ok() {
         match crate::agent::socket::AgentSocket::status(
             &crate::agent::socket_path_for(url, workspace),
             std::time::Duration::from_millis(800),
@@ -966,6 +1018,7 @@ fn cloud_checks(checks: &mut Vec<Value>, config: &Config, session: Option<&str>)
             Ok(status) => {
                 let aligned = status.url.trim_end_matches('/') == url.trim_end_matches('/')
                     && status.workspace == workspace
+                    && status.project_key_binding_v1
                     && token.as_ref().is_some_and(|token| {
                         status.token_id == lockyard_cloud_client::token_id(token)
                     });
@@ -973,7 +1026,7 @@ fn cloud_checks(checks: &mut Vec<Value>, config: &Config, session: Option<&str>)
                     checks,
                     "daemon_alignment",
                     if aligned { "ok" } else { "failed" },
-                    "Daemon URL, workspace and token must match this project; credential fingerprints are not printed.",
+                    "Daemon scope and key must match this project. Restart the agent after upgrading.",
                 );
                 check(
                     checks,
@@ -1268,17 +1321,8 @@ mod tests {
             let upgraded = manifest(&path).unwrap().unwrap();
             assert_eq!(upgraded.toml_block.as_deref(), Some(TOML_BLOCK));
             assert_eq!(
-                upgraded.entries[0].value["env_vars"],
-                json!([
-                    "LOCKYARD_AGENT",
-                    "LOCKYARD_URL",
-                    "LOCKYARD_TOKEN_FILE",
-                    "LOCKYARD_TOKEN",
-                    "LOCKYARD_NODE_CONFIG",
-                    "XDG_CONFIG_HOME",
-                    "LOCKYARD_REQUIRE_E2EE",
-                    "LOCKYARD_E2EE_WORKSPACE_ID"
-                ])
+                upgraded.entries[0].value,
+                json!({"command":"lockyard","args":["mcp"]})
             );
             assert_eq!(
                 setup_at(dir.path(), "codex", SetupAction::Check, dir.path()).unwrap()["ok"],

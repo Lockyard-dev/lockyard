@@ -27,6 +27,7 @@ use lockyard_core::windows::ipc::LocalStream as UnixStream;
 pub struct AgentSocket {
     path: PathBuf,
     workspace: String,
+    url: Option<String>,
     timeout: Duration,
     prepare_task_create_v1: bool,
     task_search: Option<(String, bool)>,
@@ -83,7 +84,7 @@ impl AgentSocket {
             && let Some((url, session)) = &self.fallback_session
             && session == selected
         {
-            lockyard_core::session_key::remember_fallback(url, session)
+            lockyard_core::session_key::remember_fallback(url, &self.workspace, session)
                 .map_err(|error| ClientError::Invalid(error.to_string()))?;
             return Ok(true);
         }
@@ -131,12 +132,12 @@ impl AgentSocket {
             return Ok(None);
         };
         if selected != session
-            || !lockyard_core::session_key::is_fallback(url, session)
+            || !lockyard_core::session_key::is_fallback(url, &self.workspace, session)
                 .map_err(|error| ClientError::Invalid(error.to_string()))?
         {
             return Ok(None);
         }
-        crate::open::direct_client_for_session(url, session)
+        crate::open::direct_client_for_session(url, &self.workspace, session)
             .and_then(|client| Ok(client.configure_content_encryption(session)?))
             .map(Some)
             .map_err(|error| ClientError::Invalid(error.to_string()))
@@ -148,6 +149,7 @@ impl AgentSocket {
         let socket = Self {
             path: path.to_path_buf(),
             workspace: workspace.to_string(),
+            url: Some(url.to_owned()),
             timeout,
             prepare_task_create_v1: false,
             task_search: None,
@@ -170,6 +172,7 @@ impl AgentSocket {
         Self {
             path: path.to_path_buf(),
             workspace: workspace.to_string(),
+            url: Some(url.to_owned()),
             timeout,
             prepare_task_create_v1: false,
             task_search: None,
@@ -195,6 +198,7 @@ impl AgentSocket {
         let socket = Self {
             path: path.to_path_buf(),
             workspace: workspace.to_string(),
+            url: Some(url.to_owned()),
             timeout,
             prepare_task_create_v1: false,
             task_search: None,
@@ -207,6 +211,7 @@ impl AgentSocket {
         let status = socket.ping().ok()?;
         (status.url.trim_end_matches('/') == url.trim_end_matches('/')
             && status.workspace == workspace
+            && status.project_key_binding_v1
             && status.accepts_caller_token(credential.map(|key| key.id.as_str()))
             && status.status_read_v1
             // The abandoned worker cannot be interrupted inside ureq. With independent
@@ -248,7 +253,10 @@ impl AgentSocket {
         check_credential: bool,
     ) -> Option<Self> {
         let status = self.ping().ok()?;
-        if check_credential && !status.accepts_caller_token(credential.map(|key| key.id.as_str())) {
+        if check_credential
+            && (!status.project_key_binding_v1
+                || !status.accepts_caller_token(credential.map(|key| key.id.as_str())))
+        {
             return None;
         }
         self.credential = credential.cloned();
@@ -271,6 +279,7 @@ impl AgentSocket {
         Self {
             path: path.to_path_buf(),
             workspace: workspace.to_string(),
+            url: Some(url.to_owned()),
             timeout,
             prepare_task_create_v1: false,
             task_search: None,
@@ -297,6 +306,7 @@ impl AgentSocket {
         Self {
             path: path.to_path_buf(),
             workspace: String::new(),
+            url: None,
             timeout,
             prepare_task_create_v1: false,
             task_search: None,
@@ -346,6 +356,7 @@ impl AgentSocket {
             .filter(|_| !matches!(request, Request::Ping));
         let envelope = Envelope {
             workspace: self.workspace.clone(),
+            url: self.url.clone(),
             expected_token_id: credential.map(|key| key.id.clone()),
             credential_proof: credential.map(|key| key.proof.clone()),
             delegated: std::env::var_os("LOCKYARD_PARENT_CLAIM").is_some(),
@@ -622,7 +633,7 @@ impl Transport for AgentSocket {
         use lockyard_core::{Backend, Error};
         let (url, supported) = self.task_search.as_ref()?;
         let direct = || -> lockyard_core::Result<_> {
-            let client = crate::open::direct_client_for_session(url, session)?
+            let client = crate::open::direct_client_for_session(url, &self.workspace, session)?
                 .configure_content_encryption(session)?;
             lockyard_cloud_client::CloudBackend::new(client, session).task_text_search(query)
         };
@@ -877,6 +888,7 @@ mod tests {
                 let socket = AgentSocket {
                     path,
                     workspace: "team".into(),
+                    url: None,
                     timeout: Duration::from_secs(2),
                     prepare_task_create_v1: false,
                     task_search: None,
@@ -969,6 +981,7 @@ mod tests {
         let answer = AgentSocket {
             path,
             workspace: "test".into(),
+            url: None,
             timeout: Duration::from_secs(2),
             prepare_task_create_v1: false,
             task_search: None,
@@ -1123,7 +1136,7 @@ mod tests {
                         "pid": 42, "view_fresh": false, "view_age_ms": null,
                         "claims": 0, "board": 0, "sessions": 0, "outbox": 0,
                         "coordination_seq": 0, "registry_seq": 0,
-                        "requires_matching_token": false
+                        "requires_matching_token": false, "project_key_binding_v1": true
                     }
                 });
                 if supports_status {
@@ -1175,6 +1188,7 @@ mod tests {
         let socket = AgentSocket {
             path,
             workspace: "team".into(),
+            url: None,
             timeout: Duration::from_secs(1),
             prepare_task_create_v1: false,
             task_search: None,

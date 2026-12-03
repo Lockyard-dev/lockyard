@@ -27,8 +27,9 @@ pub(crate) fn route(
     socket_timeout: Duration,
 ) -> Result<Route> {
     let left = || deadline.saturating_duration_since(Instant::now());
-    let automatic_claude = lockyard_core::config::token_source_for(url, session)? == "claude";
-    let token = lockyard_core::config::optional_session_token(url, session)?;
+    let automatic_claude =
+        lockyard_core::config::token_source_for(url, workspace, session)? == "claude";
+    let token = lockyard_core::config::optional_session_token(url, workspace, session)?;
     let credential = token.as_deref().map(CallerCredential::from_token);
     if let Some(socket) = AgentSocket::connect_for_credential(
         &agent::socket_path_for(url, workspace),
@@ -46,7 +47,7 @@ pub(crate) fn route(
         )));
     }
     crate::open::trusted_url(url)?;
-    let client = Client::for_session(url, session, Some(left()))?;
+    let client = Client::for_session(url, workspace, session, Some(left()))?;
     // A proven session_name_bound may have changed the selected key. Reuse the
     // matching service's reservations and wake cursor after that downgrade too.
     let direct_credential = CallerCredential::from_client(&client);

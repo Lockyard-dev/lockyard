@@ -158,6 +158,7 @@ pub fn launchd_plist(spec: &UnitSpec) -> String {
   <array>
     <string>{exe}</string>
     <string>agent</string>
+    <string>--installed-service</string>
   </array>
   <key>WorkingDirectory</key><string>{work}</string>
   <key>EnvironmentVariables</key>
@@ -184,7 +185,7 @@ fn unit_quote(text: &str) -> String {
 /// Text of the systemd user unit.
 pub fn systemd_unit(spec: &UnitSpec) -> String {
     format!(
-        "[Unit]\nDescription=Lockyard agent\n\n[Service]\nExecStart={} agent\nWorkingDirectory={}\nEnvironment={}\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Lockyard agent\n\n[Service]\nExecStart={} agent --installed-service\nWorkingDirectory={}\nEnvironment={}\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n",
         unit_quote(&spec.executable.display().to_string()),
         spec.work_dir.display().to_string().replace('%', "%%"),
         unit_quote(&format!(
@@ -454,7 +455,7 @@ mod tests {
     #[test]
     fn the_systemd_unit_quotes_its_values_and_keeps_cwd_safe() {
         let text = systemd_unit(&spec());
-        assert!(text.contains("ExecStart=\"/opt/a b/lockyard\" agent\n"));
+        assert!(text.contains("ExecStart=\"/opt/a b/lockyard\" agent --installed-service\n"));
         assert!(
             text.contains("Environment=\"LOCKYARD_TOKEN_FILE=/home/me/.config/lockyard/token\"\n")
         );

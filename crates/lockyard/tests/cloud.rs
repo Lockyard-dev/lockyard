@@ -55,6 +55,7 @@ struct State {
     tokens_created: usize,
     survey_lost: Vec<Value>,
     seen: Vec<Seen>,
+    authorization_headers: std::collections::HashMap<String, usize>,
     claims: Vec<Value>,
     inbox: Vec<Value>,
     seen_ids: Vec<i64>,
@@ -172,7 +173,10 @@ impl Drop for ServerLifecycle {
 
 impl Server {
     fn start() -> Self {
-        let permit = Arc::new(FixturePermit::acquire());
+        Self::start_with_permit(Arc::new(FixturePermit::acquire()))
+    }
+
+    fn start_with_permit(permit: Arc<FixturePermit>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(State::default()));
@@ -288,6 +292,12 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
         let request_number = {
             let mut state = state.lock().unwrap();
             state.requests_started += 1;
+            if let Some(value) = &token {
+                *state
+                    .authorization_headers
+                    .entry(value.clone())
+                    .or_default() += 1;
+            }
             if is_status_read {
                 state.status_read_events.push((path.clone(), true));
                 state
@@ -1152,6 +1162,19 @@ fn cloud_project(server: &Server) -> tempfile::TempDir {
     dir
 }
 
+fn fixture_bindings(runtime: &Path, url: &str, workspace: &str) -> PathBuf {
+    let scope = lockyard_core::credentials::fingerprint(&format!("{url}\n{workspace}"));
+    let path = runtime
+        .join("fixture-bindings")
+        .join(format!("{scope}.toml"));
+    if !url.is_empty() && !path.exists() {
+        for key in ["test-token", "claude-test-token"] {
+            lockyard_core::credentials::bind_in(&path, url, workspace, key).unwrap();
+        }
+    }
+    path
+}
+
 fn binary(dir: &Path, runtime: &Path) -> Command {
     // Every caller owns this freshly-created tempdir; it is the private XDG state parent.
     #[cfg(unix)]
@@ -1173,6 +1196,10 @@ fn binary(dir: &Path, runtime: &Path) -> Command {
         .lines()
         .find_map(|line| line.strip_prefix("url = '")?.strip_suffix("'"))
         .unwrap_or_default();
+    let workspace = config
+        .lines()
+        .find_map(|line| line.strip_prefix("workspace = '")?.strip_suffix("'"))
+        .unwrap_or("team");
     // These subprocesses simulate CLI and MCP hosts independently from the test runner.
     for (name, _) in std::env::vars_os() {
         let name_str = name.to_string_lossy();
@@ -1183,6 +1210,10 @@ fn binary(dir: &Path, runtime: &Path) -> Command {
     command
         .current_dir(dir)
         .env("LOCKYARD_URL", url)
+        .env(
+            "LOCKYARD_CREDENTIALS",
+            fixture_bindings(runtime, url, workspace),
+        )
         .env("XDG_RUNTIME_DIR", runtime)
         .env("XDG_STATE_HOME", runtime.join("state"))
         .env("XDG_CONFIG_HOME", runtime.join("config"))
@@ -1241,6 +1272,288 @@ fn an_untrusted_project_url_sends_no_token() {
     assert_eq!(result.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&result.stderr).contains("lockyard cloud trust"));
     assert!(server.seen("GET", "/api/v1/zones/claims").is_empty());
+}
+
+#[test]
+fn project_isolation_local_mode_ignores_an_inherited_cloud_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    lockyard_core::Store::init(dir.path()).unwrap();
+    std::fs::write(dir.path().join(".lockyard/config.toml"), "mode = 'local'\n").unwrap();
+    let key = runtime.path().join("foreign-token");
+    std::fs::write(&key, "synthetic-other-project-key").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let result = binary(dir.path(), runtime.path())
+        .args(["--json", "doctor", "--client", "claude"])
+        .env("LOCKYARD_URL", "https://foreign.invalid")
+        .env("LOCKYARD_WORKSPACE", "foreign")
+        .env("LOCKYARD_TOKEN_FILE", key)
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|check| check["name"] == "local_store" && check["state"] == "ok"),
+        "{report}"
+    );
+    assert!(
+        !checks.iter().any(|check| check["name"] == "server_trust"),
+        "{report}"
+    );
+}
+
+#[test]
+fn project_isolation_authorization_stays_in_its_server_and_workspace() {
+    let server = Server::start();
+    let other = Server::start_with_permit(Arc::clone(&server._permit));
+    let a = cloud_project(&server);
+    let b = cloud_project(&other);
+    let c = cloud_project(&server);
+    std::fs::write(
+        c.path().join(".lockyard/config.toml"),
+        format!(
+            "mode = 'cloud'\nurl = '{}'\nworkspace = 'other-team'\n",
+            server.url
+        ),
+    )
+    .unwrap();
+    let local = tempfile::tempdir().unwrap();
+    lockyard_core::Store::init(local.path()).unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let bindings = runtime.path().join("bindings.toml");
+    let claude = runtime.path().join("config/lockyard/claude.token");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    lockyard_core::fsio::replace(&claude, b"claude-test-token", 0o600).unwrap();
+    let explicit = runtime.path().join("explicit-a.token");
+    lockyard_core::fsio::replace(&explicit, b"test-token", 0o600).unwrap();
+    server.state.lock().unwrap().claims = vec![json!({
+        "id": 763, "session": "123e4567-e89b-12d3-a456-426614174000",
+        "paths":["scope-only-file"], "meta": {}, "fence":1, "expires_at": HOLD_EXPIRES_AT
+    })];
+
+    let command = |project: &Path| {
+        let mut command = binary(project, runtime.path());
+        command
+            .env("LOCKYARD_CREDENTIALS", &bindings)
+            .env(
+                "CLAUDE_CODE_SESSION_ID",
+                "123e4567-e89b-12d3-a456-426614174000",
+            )
+            .env("LOCKYARD_CLAUDE_MCP", "1")
+            .env_remove("LOCKYARD_AGENT")
+            .env_remove("LOCKYARD_TOKEN");
+        command
+    };
+    for file in [&claude, &explicit] {
+        let result = command(a.path())
+            .args(["cloud", "bind-key", "--file"])
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    let result = command(a.path())
+        .args(["--json", "zone", "list"])
+        .env("LOCKYARD_TOKEN_FILE", &explicit)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("scope-only-file"));
+
+    let input = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}});
+    let mut mcp = command(a.path());
+    mcp.args(["mcp", "--tools", "full"]);
+    let result = project_isolation_input(&mut mcp, &input);
+    let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let authorization =
+        |server: &Server| server.state.lock().unwrap().authorization_headers.clone();
+    let before = authorization(&server);
+    assert!(before["Bearer test-token"] > 0);
+    assert!(before["Bearer claude-test-token"] > 0);
+
+    let mismatch = "different server or workspace";
+    for project in [b.path(), c.path()] {
+        let mut cli = command(project);
+        cli.args(["--json", "zone", "list"])
+            .env("LOCKYARD_TOKEN_FILE", &explicit);
+        let output = cli.output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(mismatch),
+            "{output:?}"
+        );
+
+        let mut mcp = command(project);
+        mcp.args(["mcp", "--tools", "full"]);
+        let output = project_isolation_input(&mut mcp, &input);
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(response.to_string().contains(mismatch), "{response}");
+
+        let mut hook = command(project);
+        hook.args(["hook", "claude"])
+            .env("LOCKYARD_TOKEN_FILE", &explicit);
+        let event = json!({
+            "hook_event_name":"PreToolUse","tool_name":"Edit",
+            "cwd":project,"session_id":"alice","tool_input":{"file_path":"src/lib.rs"}
+        });
+        let output = project_isolation_input(&mut hook, &event);
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(mismatch),
+            "{output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("deny"),
+            "{output:?}"
+        );
+
+        let mut agent = command(project);
+        agent.arg("agent").env("LOCKYARD_TOKEN_FILE", &explicit);
+        let output = project_isolation_input(&mut agent, &Value::Null);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(mismatch),
+            "{output:?}"
+        );
+    }
+
+    let output = command(local.path())
+        .args(["--json", "zone", "list"])
+        .env("LOCKYARD_URL", &server.url)
+        .env("LOCKYARD_WORKSPACE", "team")
+        .env("LOCKYARD_TOKEN_FILE", &explicit)
+        .output()
+        .unwrap();
+    assert_eq!(json_of(&output), json!([]));
+    assert_eq!(authorization(&server), before);
+    assert!(authorization(&other).is_empty());
+
+    let agent = start_agent(a.path(), runtime.path());
+    for project in [b.path(), c.path()] {
+        let output = binary(project, runtime.path())
+            .args(["--json", "status"])
+            .env("LOCKYARD_AGENT", "alice")
+            .env_remove("LOCKYARD_TOKEN")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("scope-only-file"),
+            "{output:?}"
+        );
+    }
+    agent.stop();
+    assert!(authorization(&other).is_empty());
+}
+
+fn project_isolation_input(command: &mut Command, input: &Value) -> Output {
+    let mut child = Agent(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    if !input.is_null() {
+        writeln!(child.0.stdin.take().unwrap(), "{input}").unwrap();
+    } else {
+        drop(child.0.stdin.take());
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "project isolation command did not exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut output = Output {
+        status,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut output.stdout)
+        .unwrap();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut output.stderr)
+        .unwrap();
+    output
+}
+
+#[test]
+fn project_isolation_unbound_claude_key_is_refused_offline() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let state = dir.path().join(".lockyard");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(
+        state.join("config.toml"),
+        "mode = 'cloud'\nurl = 'https://foreign.invalid'\nworkspace = 'foreign'\n",
+    )
+    .unwrap();
+    let key = runtime.path().join("claude.token");
+    std::fs::write(&key, "synthetic-other-project-key").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let result = binary(dir.path(), runtime.path())
+        .args(["--json", "doctor", "--client", "claude"])
+        .env("LOCKYARD_CLAUDE_TOKEN_FILE", key)
+        .env("LOCKYARD_CLAUDE_MCP", "1")
+        .env(
+            "CLAUDE_CODE_SESSION_ID",
+            "123e4567-e89b-12d3-a456-426614174000",
+        )
+        .env_remove("LOCKYARD_AGENT")
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&result.stdout);
+    for value in [
+        "foreign.invalid",
+        "claude.token",
+        "synthetic-other-project-key",
+    ] {
+        assert!(!report.contains(value), "{report}");
+    }
+    let report: Value = serde_json::from_str(&report).unwrap();
+    for check in [
+        "mode_source",
+        "server_source",
+        "workspace_source",
+        "key_file_source",
+    ] {
+        assert!(
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == check),
+            "{report}"
+        );
+    }
+    let binding = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "credential_binding")
+        .unwrap();
+    assert_eq!(binding["state"], "failed", "{binding}");
 }
 
 fn cli(dir: &Path, runtime: &Path, args: &[&str]) -> Output {
@@ -2944,7 +3257,7 @@ fn cloud_status_hung_aggregate_falls_back_to_authoritative_direct_reads() {
                     let reply = json!({"status": {
                         "url": url, "workspace": "team",
                         "token_id": lockyard_cloud_client::token_id("test-token"),
-                        "status_read_v1": true, "pid": 1, "view_fresh": false,
+                        "status_read_v1": true, "project_key_binding_v1": true, "pid": 1, "view_fresh": false,
                         "view_age_ms": null, "claims": 0, "board": 0, "sessions": 0,
                         "outbox": 0, "coordination_seq": 0, "registry_seq": 0
                     }});
@@ -3126,8 +3439,12 @@ fn agent_service_opens_socket_when_project_root_is_unreadable() {
     );
     command
         .current_dir(runtime.path())
-        .arg("agent")
+        .args(["agent", "--installed-service"])
         .env("LOCKYARD_URL", &url)
+        .env(
+            "LOCKYARD_CREDENTIALS",
+            fixture_bindings(runtime.path(), &url, "team"),
+        )
         .env("LOCKYARD_TOKEN", "test-token")
         .env("XDG_RUNTIME_DIR", runtime.path())
         .env("XDG_STATE_HOME", runtime.path().join("state"))
@@ -4417,7 +4734,7 @@ fn hook_check_refuses_unknown_from_the_agent_socket() {
             let reply = if operation == "ping" {
                 json!({"status":{
                     "url":url, "workspace":"team", "token_id":lockyard_cloud_client::token_id("test-token"),
-                    "pid":1, "view_fresh":false, "view_age_ms":null, "claims":0, "board":0,
+                    "pid":1, "project_key_binding_v1":true, "view_fresh":false, "view_age_ms":null, "claims":0, "board":0,
                     "sessions":0, "outbox":0, "coordination_seq":0, "registry_seq":0
                 }})
             } else {

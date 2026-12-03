@@ -101,12 +101,10 @@ fn version_and_every_doctor_path_show_the_same_build_identity() {
 
 #[test]
 fn commands_outside_a_project_say_so() {
-    // Prefer a real system temp dir: the sandbox often sets TMPDIR inside a tree that already
-    // has a Lockyard project above it, and find_root would walk into that instead.
     let dir = tempfile::Builder::new()
         .prefix("lockyard-no-project-")
-        .tempdir_in("/tmp")
-        .unwrap_or_else(|_| tempfile::tempdir().unwrap());
+        .tempdir()
+        .unwrap();
     if lockyard_core::paths::find_root(dir.path()).is_some() {
         return;
     }
@@ -383,6 +381,9 @@ fn cloud_status_with_registry(
     )
     .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_lockyard"));
+    let bindings = dir.path().join("bindings.toml");
+    lockyard_core::credentials::bind_in(&bindings, &url, "team", "test-token").unwrap();
+    command.env("LOCKYARD_CREDENTIALS", bindings);
     if json_output && !mcp {
         command.arg("--json");
     }
@@ -821,8 +822,8 @@ fn setup_writes_a_client_config_and_uninstall_takes_it_back() {
 fn doctor_fails_outside_a_project_and_names_the_fix() {
     let dir = tempfile::Builder::new()
         .prefix("lockyard-no-project-")
-        .tempdir_in("/tmp")
-        .unwrap_or_else(|_| tempfile::tempdir().unwrap());
+        .tempdir()
+        .unwrap();
     if lockyard_core::paths::find_root(dir.path()).is_some() {
         return;
     }
@@ -1028,7 +1029,7 @@ fn required_e2ee_cloud_hooks_never_contact_a_legacy_agent() {
         };
         let mut stream = accept();
         assert_eq!(read_request(&mut stream)["op"], "ping");
-        writeln!(stream, "{}", json!({"status": {"url":"https://example.test", "workspace":"team", "pid":1, "requires_matching_token":false, "view_fresh":true, "view_age_ms":0, "claims":0, "board":0, "sessions":0, "outbox":0, "coordination_seq":0, "registry_seq":0}})).unwrap();
+        writeln!(stream, "{}", json!({"status": {"url":"https://example.test", "workspace":"team", "pid":1, "project_key_binding_v1":true, "requires_matching_token":false, "view_fresh":true, "view_age_ms":0, "claims":0, "board":0, "sessions":0, "outbox":0, "coordination_seq":0, "registry_seq":0}})).unwrap();
         let mut stream = accept();
         assert_eq!(read_request(&mut stream)["op"], "touch");
     });
@@ -1176,6 +1177,13 @@ fn mcp(dir: &Path, agent: &str, input: &str) -> Output {
 fn mcp_with(dir: &Path, agent: &str, extra: &[&str], env: &[(&str, &str)], input: &str) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lockyard"));
     command.arg("mcp").args(extra);
+    if let Some((_, token)) = env.iter().find(|(name, _)| *name == "LOCKYARD_TOKEN")
+        && let Some((_, url)) = env.iter().find(|(name, _)| *name == "LOCKYARD_URL")
+    {
+        let bindings = dir.join("bindings.toml");
+        lockyard_core::credentials::bind_in(&bindings, url, "team", token).unwrap();
+        command.env("LOCKYARD_CREDENTIALS", bindings);
+    }
     for (key, value) in env {
         command.env(key, value);
     }
@@ -1713,12 +1721,15 @@ fn task_text_search_cli_can_still_search_raw_registry_metadata() {
         format!("mode = 'cloud'\nurl = '{url}'\nworkspace = 'team'\n"),
     )
     .unwrap();
+    let bindings = dir.path().join("bindings.toml");
+    lockyard_core::credentials::bind_in(&bindings, &url, "team", "test-token").unwrap();
     for (id, cursor) in [("FE-1", None), ("FE-9", Some("raw/next"))] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lockyard"));
         command
             .args(["task", "search", id, "--metadata", "--json"])
             .current_dir(dir.path())
             .env("LOCKYARD_TOKEN", "test-token")
+            .env("LOCKYARD_CREDENTIALS", &bindings)
             .env("LOCKYARD_URL", &url)
             .env("LOCKYARD_AGENT", "alice")
             .env("XDG_RUNTIME_DIR", dir.path())
@@ -1815,11 +1826,13 @@ fn zone_wait_free_returns_zero_for_free_and_one_for_timeout_without_claiming() {
 #[test]
 fn zone_wait_free_errors_exit_two_before_and_after_open() {
     let empty = tempfile::tempdir().unwrap();
-    let no_project = lockyard(
-        empty.path(),
-        "alice",
-        &["zone", "wait-free", "src", "--timeout", "0"],
-    );
+    let no_project = Command::new(env!("CARGO_BIN_EXE_lockyard"))
+        .current_dir(empty.path().ancestors().last().unwrap())
+        .env("HOME", empty.path())
+        .env("LOCKYARD_AGENT", "alice")
+        .args(["zone", "wait-free", "src", "--timeout", "0"])
+        .output()
+        .unwrap();
     assert_eq!(no_project.status.code(), Some(2));
     let dir = project();
     let outside = lockyard(
@@ -1866,11 +1879,14 @@ fn zone_takeover_force_is_sent_only_when_set_for_cli_and_mcp() {
             Reply::json(200, claim.clone()),
         );
     }
+    let bindings = dir.path().join("bindings.toml");
+    lockyard_core::credentials::bind_in(&bindings, &url, "team", "test-token").unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_lockyard"))
             .args(args)
             .current_dir(dir.path())
             .env("LOCKYARD_TOKEN", "test-token")
+            .env("LOCKYARD_CREDENTIALS", &bindings)
             .env("LOCKYARD_URL", &url)
             .env("LOCKYARD_AGENT", "alice")
             .env("XDG_RUNTIME_DIR", dir.path())

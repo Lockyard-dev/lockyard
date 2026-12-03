@@ -25,6 +25,7 @@ fn status(
     agent: Option<&str>,
     now: i64,
     url: &str,
+    workspace: &str,
 ) -> Result<Value> {
     // Mail count is optional: legacy paging or a failed counter must not hide work.
     let unread = agent.and_then(|name| backend.unread(name).ok());
@@ -73,7 +74,11 @@ fn status(
                 task
             })
             .collect();
-        let source = lockyard_core::config::token_source_for(url, agent.unwrap_or("lockyard-cli"))?;
+        let source = lockyard_core::config::token_source_for(
+            url,
+            workspace,
+            agent.unwrap_or("lockyard-cli"),
+        )?;
         let mut answer = json!({"unread": unread, "claims": claims, "work": work, "offers": offers, "tasks": tasks, "lost": lost, "token_source": source});
         if agent.is_some() && unread.is_none() {
             answer["unread_unavailable"] = json!(true);
@@ -369,6 +374,7 @@ pub(super) fn run_tool(
                 agent,
                 now,
                 config.url.as_deref().unwrap_or(""),
+                config.workspace.as_deref().unwrap_or(""),
             )
         }
         "zone_claim" => {

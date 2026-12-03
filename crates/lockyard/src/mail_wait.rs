@@ -194,7 +194,8 @@ pub(crate) fn run(cwd: &Path, session: &str, timeout: Duration) -> u8 {
             crate::notifications::Route::Agent(socket) => {
                 // A warm mailbox is entirely local. Only a missing snapshot needs
                 // cloud authentication, where an old name can prove a downgrade.
-                if lockyard_core::config::token_source_for(&url, session).ok()? == "claude"
+                if lockyard_core::config::token_source_for(&url, &workspace, session).ok()?
+                    == "claude"
                     && socket
                         .ask(&crate::agent::wire::Request::PeekMail {
                             session: session.into(),
@@ -211,7 +212,9 @@ pub(crate) fn run(cwd: &Path, session: &str, timeout: Duration) -> u8 {
                             .min(u64::MAX as u128) as u64,
                     );
                     let _ = socket.call(&probe);
-                    if lockyard_core::config::token_source_for(&url, session).ok()? != "claude" {
+                    if lockyard_core::config::token_source_for(&url, &workspace, session).ok()?
+                        != "claude"
+                    {
                         // Route again under the now-sticky key, retaining the same total budget.
                         return Some(run(
                             cwd,

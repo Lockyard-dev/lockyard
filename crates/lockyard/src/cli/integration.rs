@@ -69,7 +69,7 @@ pub(super) fn setup(client: SetupClient) -> String {
             format!("Add to .mcp.json:\n{server}"),
         ],
         SetupClient::Codex => vec![
-            "Add to ~/.codex/config.toml:\n[mcp_servers.lockyard]\ncommand = \"lockyard\"\nargs = [\"mcp\"]\nenv_vars = [\"LOCKYARD_AGENT\", \"LOCKYARD_URL\", \"LOCKYARD_TOKEN_FILE\", \"LOCKYARD_TOKEN\", \"LOCKYARD_NODE_CONFIG\", \"XDG_CONFIG_HOME\", \"LOCKYARD_REQUIRE_E2EE\", \"LOCKYARD_E2EE_WORKSPACE_ID\"]"
+            "Add to ~/.codex/config.toml:\n[mcp_servers.lockyard]\ncommand = \"lockyard\"\nargs = [\"mcp\"]"
                 .to_string(),
         ],
         SetupClient::Cursor => vec![format!("Add to .cursor/mcp.json:\n{server}")],
@@ -216,22 +216,26 @@ pub(super) fn run_doctor(cwd: &Path, agent: Option<&String>) -> Result<Output> {
     });
 
     let config = Config::load(&root)?;
+    for (label, source) in crate::onboarding::project_sources(&root, &config, name.as_deref()) {
+        findings.push(setup::Finding::ok_check(label, source));
+    }
     if config.mode == Mode::Cloud {
-        // The network probe may discover an old session binding. Diagnose the final choice.
         let cloud = cloud_finding(&config, name.as_deref());
         findings.push(
             match lockyard_core::config::token_source_for(
                 config.url.as_deref().unwrap_or(""),
+                config.workspace.as_deref().unwrap_or(""),
                 name.as_deref().unwrap_or("lockyard-cli"),
             ) {
                 Ok(source) => setup::Finding::ok_check("selected key", source),
-                Err(error) => setup::Finding::failed("selected key", error.to_string()),
+                Err(_) => setup::Finding::failed("selected key", "Selection state is unavailable."),
             },
         );
         for (label, mcp) in [("Claude key (CLI)", false), ("Claude key (MCP)", true)] {
             findings.push(
                 match lockyard_core::config::claude_key_reason_for(
                     config.url.as_deref().unwrap_or(""),
+                    config.workspace.as_deref().unwrap_or(""),
                     name.as_deref().unwrap_or("lockyard-cli"),
                     mcp,
                 ) {
@@ -240,25 +244,26 @@ pub(super) fn run_doctor(cwd: &Path, agent: Option<&String>) -> Result<Output> {
                 },
             );
         }
-        match config.url.as_deref()
-            .and_then(|url| open::default_token_role(url, Duration::from_millis(500)))
-            .as_deref()
+        if cloud.ok
+            && let Ok((url, workspace)) = open::endpoint(&config)
         {
-            Some("agent") => {}
-            Some(role) => findings.push(setup::Finding::failed(
-                "default token",
-                format!("{role}: ключ по умолчанию должен быть ключом агента"),
-            )),
-            None => findings.push(setup::Finding::ok_check(
-                "default token",
-                "Внимание. Роль не подтверждена. В стандартном файле должен быть ключ агента, lead/owner храните отдельно.",
-            )),
+            match open::default_token_role(&url, &workspace, Duration::from_millis(500)).as_deref() {
+                Some("agent") => {}
+                Some(_) => findings.push(setup::Finding::failed(
+                    "default token",
+                    "ключ по умолчанию должен быть ключом агента",
+                )),
+                None => findings.push(setup::Finding::ok_check(
+                    "default token",
+                    "Роль не подтверждена. В стандартном файле должен быть ключ агента, lead/owner храните отдельно.",
+                )),
+            }
         }
         findings.push(cloud);
     } else {
         findings.push(setup::Finding::ok_check(
-            "mode",
-            "local: everything stays in .lockyard/",
+            "local_store",
+            "Project storage is available.",
         ));
     }
 
@@ -306,25 +311,29 @@ pub(super) fn run_doctor(cwd: &Path, agent: Option<&String>) -> Result<Output> {
     doctor_output(findings)
 }
 
-/// Asks the configured server for something only a working token and URL can answer.
-pub(super) fn cloud_finding(
-    config: &lockyard_core::config::Config,
-    agent: Option<&str>,
-) -> setup::Finding {
-    let endpoint = match open::endpoint(config) {
-        Ok((url, _)) => url,
-        Err(error) => return setup::Finding::failed("cloud", error.to_string()),
+/// Probe a trusted cloud project only after local validation. Report fixed categories.
+fn cloud_finding(config: &lockyard_core::config::Config, agent: Option<&str>) -> setup::Finding {
+    let Ok((url, workspace)) = open::endpoint(config) else {
+        return setup::Finding::failed("cloud", "Cloud configuration is incomplete.");
     };
-    match open::direct_client_for_session(&endpoint, agent.unwrap_or("lockyard-doctor")) {
-        Ok(client) => {
-            let session = agent.unwrap_or("lockyard-doctor");
-            let call = lockyard_cloud_client::Call::get(session, "/api/v1/presence".into());
-            match lockyard_cloud_client::Transport::call(&client, &call) {
-                Ok(_) => setup::Finding::ok_check("cloud", format!("{endpoint} answers")),
-                Err(error) => setup::Finding::failed("cloud", format!("{endpoint}: {error}")),
-            }
-        }
-        Err(error) => setup::Finding::failed("cloud", error.to_string()),
+    if open::trusted_url(&url).is_err() {
+        return setup::Finding::failed(
+            "cloud",
+            "The configured URL must be trusted with lockyard cloud trust.",
+        );
+    }
+    let session = agent.unwrap_or("lockyard-doctor");
+    let binding = lockyard_core::config::optional_session_token(&url, &workspace, session);
+    if !matches!(binding, Ok(Some(_))) {
+        return setup::Finding::failed("cloud", crate::onboarding::binding_detail(&binding));
+    }
+    let result = open::direct_client_for_session(&url, &workspace, session).and_then(|client| {
+        use lockyard_cloud_client::{Call, Transport};
+        Ok(client.call(&Call::get(session, "/api/v1/presence".into()))?)
+    });
+    match result {
+        Ok(_) => setup::Finding::ok_check("cloud", "The server answered the authenticated check."),
+        Err(_) => setup::Finding::failed("cloud", "The authenticated server check failed."),
     }
 }
 

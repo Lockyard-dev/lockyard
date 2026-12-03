@@ -155,7 +155,7 @@ pub(crate) fn execute(
     }
     let root = find_root(cwd).ok_or_else(|| Error::Invalid("not a Lockyard project".into()))?;
     let config = Config::load(&root)?;
-    let (url, _workspace) = crate::open::endpoint(&config)?;
+    let (url, workspace) = crate::open::endpoint(&config)?;
     let url = lockyard_cloud_client::revocations::canonical_origin(&url)
         .map_err(|e| Error::Invalid(e.to_string()))?;
     let (node_trust, peers) = node_context(node_config.as_deref())?;
@@ -202,7 +202,7 @@ pub(crate) fn execute(
         ));
     }
     private_directory(&directory)?;
-    let mut client = crate::open::direct_client(&url)?;
+    let mut client = crate::open::direct_client(&url, &workspace)?;
     if let Some(path) = node_config.as_deref() {
         let node = lockyard_node::host::NodeConfig::load(path)
             .map_err(|_| Error::Invalid("invalid node configuration".into()))?;

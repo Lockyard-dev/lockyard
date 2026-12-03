@@ -453,10 +453,15 @@ impl Store {
     /// SQLite arbitrates concurrent writers/readers; a busy checkpoint leaves the WAL intact.
     /// This never creates a local database for a cloud-only project or migrates its schema.
     pub fn checkpoint_on_shutdown(cwd: &Path) -> Result<()> {
-        use rusqlite::OpenFlags;
         let Some(root) = find_root(cwd) else {
             return Ok(());
         };
+        Self::checkpoint_project_on_shutdown(&root)
+    }
+
+    /// Checkpoint only this project, even when its directory is temporarily inaccessible.
+    pub fn checkpoint_project_on_shutdown(root: &Path) -> Result<()> {
+        use rusqlite::OpenFlags;
         let path = root.join(DIR_NAME).join(DB_NAME);
         #[cfg(windows)]
         let mut database = match windows_database(&root.join(DIR_NAME), false) {

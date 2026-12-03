@@ -24,6 +24,9 @@ fn command(root: &Path) -> Command {
         .current_dir(root)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .env("XDG_STATE_HOME", root.join("state-home"))
         .env("XDG_CONFIG_HOME", root.join("config"));
     command
 }
@@ -49,7 +52,7 @@ fn init(root: &Path, node: &str) -> (PathBuf, NodeConfig) {
     fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
     private_write(&keys.join("workflow-fixture.key"), &[91; 32]);
     let path = root.join("node.toml");
-    let state = root.join("state");
+    let state = root.join("s");
     cli(
         root,
         &[
@@ -84,7 +87,7 @@ fn serve(root: &Path, config: &Path) -> Service {
     let child = command(root)
         .args(["node", "serve", "--config", config.to_str().unwrap()])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut service = Service(child);
@@ -103,10 +106,12 @@ fn serve(root: &Path, config: &Path) -> Service {
         if output.status.success() {
             return service;
         }
-        assert!(
-            service.0.try_wait().unwrap().is_none(),
-            "fixture daemon stopped before readiness"
-        );
+        if let Some(status) = service.0.try_wait().unwrap() {
+            let mut diagnostics = String::new();
+            std::io::Read::read_to_string(&mut service.0.stderr.take().unwrap(), &mut diagnostics)
+                .unwrap();
+            panic!("fixture daemon stopped before readiness: {status} {diagnostics}");
+        }
         assert!(Instant::now() < deadline, "fixture daemon was not ready");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -144,8 +149,8 @@ fn mcp(root: &Path, name: &str, arguments: Value) -> Value {
 #[test]
 fn distributed_dag_real_cli_encrypted_quic_signed_negative_runtime_and_restart() {
     let root = tempfile::tempdir().unwrap();
-    let controller_root = root.path().join("controller");
-    let worker_root = root.path().join("worker");
+    let controller_root = root.path().join("c");
+    let worker_root = root.path().join("w");
     let (controller_path, mut controller) = init(&controller_root, "controller");
     let (worker_path, mut worker) = init(&worker_root, "worker");
     let worker_pin =

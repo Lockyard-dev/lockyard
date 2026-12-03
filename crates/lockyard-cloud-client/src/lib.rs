@@ -1004,17 +1004,18 @@ impl Client {
     /// Explicit files and ordinary agent credentials never enter this retry path.
     pub fn for_session(
         base_url: &str,
+        workspace: &str,
         session: &str,
         budget: Option<Duration>,
     ) -> Result<Self, ClientError> {
         use lockyard_core::config::{Config, token_source_for};
         let started = Instant::now();
-        let automatic_claude = token_source_for(base_url, session)
+        let automatic_claude = token_source_for(base_url, workspace, session)
             .map_err(|error| ClientError::Invalid(error.to_string()))?
             == "claude";
         let client = Self::new(
             base_url,
-            Config::token_for_session(base_url, session)
+            Config::token_for_session(base_url, workspace, session)
                 .map_err(|error| ClientError::Invalid(error.to_string()))?,
         )?;
         if !automatic_claude {
@@ -1031,11 +1032,11 @@ impl Client {
         });
         match client.call(&probe) {
             Err(ClientError::Denied(error)) if error.code == "session_name_bound" => {
-                lockyard_core::session_key::remember_fallback(base_url, session)
+                lockyard_core::session_key::remember_fallback(base_url, workspace, session)
                     .map_err(|error| ClientError::Invalid(error.to_string()))?;
                 let agent = Self::new(
                     base_url,
-                    Config::token_for_session(base_url, session)
+                    Config::token_for_session(base_url, workspace, session)
                         .map_err(|error| ClientError::Invalid(error.to_string()))?,
                 )?;
                 probe.deadline_ms = budget.map(|budget| {
@@ -2209,13 +2210,7 @@ pub fn token_id(token: &str) -> String {
 
 /// Bind durable operation receipts to a credential without storing its value.
 /// This fingerprint is not an authentication token and must never replace authorization.
-pub fn credential_fingerprint(token: &str) -> String {
-    ring::digest::digest(&ring::digest::SHA256, token.as_bytes())
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
+pub use lockyard_core::credentials::fingerprint as credential_fingerprint;
 
 /// Separate the local IPC verifier from fingerprints published in agent status.
 pub fn ipc_credential_proof(token: &str) -> String {
@@ -2617,7 +2612,8 @@ mod tests {
     fn exercise_task_search_protocol_wait(hold_http_worker: bool, cancel: bool) {
         use std::sync::mpsc;
 
-        let server = FakeServer::start_routed_with_capabilities(&[registry::TASK_SEARCH_CAPABILITY]);
+        let server =
+            FakeServer::start_routed_with_capabilities(&[registry::TASK_SEARCH_CAPABILITY]);
         let mut client = Client::new(&server.url(), "fixture".into()).unwrap();
         client.set_http_worker_limit(1);
         client.negotiated_protocol("me").unwrap();

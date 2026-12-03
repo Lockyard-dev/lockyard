@@ -22,7 +22,10 @@ pub(super) fn run_cloud(
         .or_else(env_agent)
         .unwrap_or_else(|| "lockyard-cli".to_string());
     let answer = match command {
-        CloudCommand::Trust { .. } | CloudCommand::Login { .. } | CloudCommand::Logout { .. } => {
+        CloudCommand::Trust { .. }
+        | CloudCommand::BindKey { .. }
+        | CloudCommand::Login { .. }
+        | CloudCommand::Logout { .. } => {
             unreachable!("these are handled before opening the project")
         }
         CloudCommand::Protocol => backend.cloud_protocol()?,
@@ -164,6 +167,17 @@ pub(super) fn cloud_server(cwd: &Path, asked: Option<String>) -> Result<(String,
     Ok((url.trim_end_matches('/').to_string(), false))
 }
 
+pub(super) fn run_cloud_bind_key(cwd: &Path, file: Option<&Path>) -> Result<Output> {
+    let root = lockyard_core::paths::find_root(cwd).ok_or(Error::NoProject)?;
+    let config = lockyard_core::config::Config::load(&root)?;
+    let (url, workspace) = open::endpoint(&config)?;
+    lockyard_core::config::bind_key(file, &url, &workspace)?;
+    output(
+        &json!({"bound": true}),
+        "Cloud key bound to this project's server and workspace.",
+    )
+}
+
 pub(super) fn run_cloud_login(cwd: &Path, url: Option<String>, no_browser: bool) -> Result<Output> {
     use lockyard_cloud_client::device;
     let (url, typed) = cloud_server(cwd, url)?;
@@ -214,8 +228,19 @@ pub(super) fn run_cloud_login(cwd: &Path, url: Option<String>, no_browser: bool)
 pub(super) fn run_cloud_logout(cwd: &Path, url: Option<String>) -> Result<Output> {
     use lockyard_core::credentials::{self, Logout};
 
-    let (url, _) = cloud_server(cwd, url)?;
-    match credentials::logout_in(&credentials::path()?, &url)? {
+    let path = credentials::path()?;
+    let (url, logout) = if let Some(url) = url {
+        let (url, _) = cloud_server(cwd, Some(url))?;
+        let logout = credentials::logout_in(&path, &url)?;
+        (url, logout)
+    } else {
+        let root = lockyard_core::paths::find_root(cwd).ok_or(Error::NoProject)?;
+        let config = lockyard_core::config::Config::load(&root)?;
+        let (url, workspace) = open::endpoint(&config)?;
+        let logout = credentials::logout_project_in(&path, &url, &workspace)?;
+        (url, logout)
+    };
+    match logout {
         Logout::NoToken => output(
             &json!({"server": url, "removed": false}),
             format!("no token was stored for {url}"),
@@ -291,8 +316,8 @@ pub(super) fn run_cloud_key(cwd: &Path, command: KeyCommand) -> Result<Output> {
     use lockyard_cloud_client::WorkspaceKey;
     let root = lockyard_core::paths::find_root(cwd).ok_or(Error::NoProject)?;
     let config = lockyard_core::config::Config::load(&root)?;
-    let (url, _) = open::endpoint(&config)?;
-    let client = open::direct_client(&url)?;
+    let (url, workspace) = open::endpoint(&config)?;
+    let client = open::direct_client(&url, &workspace)?;
     let setting = client.workspace_encryption("lockyard-cli")?;
     let workspace = setting.workspace_id;
     match command {
@@ -345,8 +370,8 @@ pub(super) fn run_cloud_encryption(cwd: &Path, command: EncryptionCommand) -> Re
     use lockyard_cloud_client::WorkspaceKey;
     let root = lockyard_core::paths::find_root(cwd).ok_or(Error::NoProject)?;
     let config = lockyard_core::config::Config::load(&root)?;
-    let (url, _) = open::endpoint(&config)?;
-    let client = open::direct_client(&url)?;
+    let (url, workspace) = open::endpoint(&config)?;
+    let client = open::direct_client(&url, &workspace)?;
     let setting = client.workspace_encryption("lockyard-cli")?;
     let key = WorkspaceKey::load_for_workspace(&setting.workspace_id).map_err(Error::Invalid)?;
     match command {
@@ -498,6 +523,7 @@ fn validate_token_output(path: &Path) -> Result<()> {
         let config = lockyard_core::config::Config::load(&root)?;
         protected.extend(lockyard_core::config::session_token_files(
             config.url.as_deref().unwrap_or(""),
+            config.workspace.as_deref().unwrap_or(""),
         ));
     }
     for protected in protected {

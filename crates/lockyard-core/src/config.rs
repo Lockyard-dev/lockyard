@@ -29,37 +29,36 @@ pub enum Mode {
 impl Config {
     pub fn load(root: &Path) -> Result<Self> {
         let _span = crate::perf::Span::new("project.config");
-        let path = root.join(DIR_NAME).join("config.toml");
-        let content = match fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Self::with_explicit_cloud(
-                    Self {
-                        mode: Mode::Local,
-                        url: None,
-                        workspace: None,
-                        repository: None,
-                    },
-                    root,
-                );
-            }
+        let mut config: Self = match fs::read_to_string(root.join(DIR_NAME).join("config.toml")) {
+            Ok(content) => toml::from_str(&content).map_err(|error| {
+                Error::Invalid(format!("invalid .lockyard/config.toml: {error}"))
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self {
+                mode: Mode::Local,
+                url: None,
+                workspace: None,
+                repository: None,
+            },
             Err(error) => return Err(error.into()),
         };
-        let config: Self = toml::from_str(&content)
-            .map_err(|error| Error::Invalid(format!("invalid .lockyard/config.toml: {error}")))?;
-        let config = Self::with_explicit_cloud(config, root)?;
         if let Some(repository) = config.repository.as_deref() {
             crate::repository::validate_id(repository)?;
         }
-        if config.mode == Mode::Cloud
-            && (config.url.as_deref().is_none_or(str::is_empty)
-                || config.workspace.as_deref().is_none_or(str::is_empty))
-        {
-            return Err(Error::Invalid(
-                "cloud mode requires url and workspace in .lockyard/config.toml".into(),
-            ));
-        }
-        if config.mode == Mode::Local && (config.url.is_some() || config.workspace.is_some()) {
+        if config.mode == Mode::Cloud {
+            config.url = config
+                .url
+                .map(|url| url.trim().trim_end_matches('/').to_owned());
+            config.workspace = config
+                .workspace
+                .map(|workspace| workspace.trim().to_owned());
+            if config.url.as_deref().is_none_or(str::is_empty)
+                || config.workspace.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(Error::Invalid(
+                    "cloud mode requires url and workspace in .lockyard/config.toml".into(),
+                ));
+            }
+        } else if config.url.is_some() || config.workspace.is_some() {
             return Err(Error::Invalid(
                 "url and workspace are only valid in cloud mode".into(),
             ));
@@ -67,166 +66,127 @@ impl Config {
         Ok(config)
     }
 
-    fn with_explicit_cloud(mut config: Self, root: &Path) -> Result<Self> {
-        if std::env::var_os("LOCKYARD_TOKEN_FILE").is_some_and(|p| !p.is_empty()) {
-            config.mode = Mode::Cloud;
-            if let Ok(url) = std::env::var("LOCKYARD_URL")
-                && !url.is_empty()
-            {
-                config.url = Some(url);
-            }
-            if config.url.as_deref().is_none_or(str::is_empty) {
-                // A nested local store must not hide the workspace's cloud endpoint when a
-                // caller explicitly chose a cloud credential. Trust checks still apply.
-                for parent in root.ancestors().skip(1) {
-                    let path = parent.join(DIR_NAME).join("config.toml");
-                    let Ok(text) = fs::read_to_string(path) else {
-                        continue;
-                    };
-                    let Ok(ancestor) = toml::from_str::<Self>(&text) else {
-                        continue;
-                    };
-                    if ancestor.mode == Mode::Cloud
-                        && ancestor.url.as_deref().is_some_and(|url| !url.is_empty())
-                    {
-                        config.url = ancestor.url;
-                        if config.workspace.is_none() {
-                            config.workspace = ancestor.workspace;
-                        }
-                        break;
-                    }
-                }
-            }
-            config.workspace.get_or_insert_with(|| {
-                std::env::var("LOCKYARD_WORKSPACE").unwrap_or_else(|_| "cloud".into())
-            });
-            if config.url.as_deref().is_none_or(str::is_empty) {
-                return Err(Error::Invalid("explicit cloud token needs LOCKYARD_URL or a cloud URL in .lockyard/config.toml".into()));
-            }
-        }
-        Ok(config)
-    }
-
-    /// Gets the bearer token from the environment or the named file, never from project config.
-    pub fn token() -> Result<String> {
-        Self::token_for("")
-    }
-
-    /// Resolve cloud access using the environment's session name. Explicit token files
-    /// win, then the matching Claude session's key, then existing agent credential sources.
-    /// Inline MCP bearer tokens are ignored.
-    pub fn token_for(url: &str) -> Result<String> {
-        let session = std::env::var("LOCKYARD_AGENT")
+    /// Source category for diagnostics. An absent config or mode defaults to local.
+    pub fn mode_source(root: &Path) -> &'static str {
+        fs::read_to_string(root.join(DIR_NAME).join("config.toml"))
             .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok())
-            .unwrap_or_default();
-        Self::token_for_session(url, &session)
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .filter(|table| table.contains_key("mode"))
+            .map_or("built-in default", |_| ".lockyard/config.toml")
     }
 
-    /// CLI and MCP pass their resolved session name through this same selector.
-    pub fn token_for_session(url: &str, session: &str) -> Result<String> {
-        let mut searched = Vec::new();
-        if let Some((path, source)) = selected_token_file_for(url, session)? {
-            let token = read_token_file(&path, source)?;
-            if token.trim().is_empty() {
-                return Err(Error::Invalid(format!(
-                    "token file {} is empty",
-                    path.display()
-                )));
-            }
-            return Ok(token.trim().to_string());
-        }
-        searched.push("LOCKYARD_TOKEN_FILE (unset)".into());
-        if let Ok(token) = std::env::var("LOCKYARD_TOKEN") {
-            searched.push("LOCKYARD_TOKEN".into());
-            if !token.trim().is_empty() {
-                return Ok(token.trim().to_string());
-            }
-        } else {
-            searched.push("LOCKYARD_TOKEN (unset)".into());
-        }
-        if !url.is_empty() {
-            let creds = crate::credentials::path()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| "credentials".into());
-            searched.push(format!("credentials for {url} ({creds})"));
-            if let Some(entry) = crate::credentials::find(url)?
-                && !entry.token.trim().is_empty()
-            {
-                return Ok(entry.token.trim().to_string());
-            }
-        } else {
-            searched.push("credentials (no url)".into());
-        }
-        if let Some(path) = default_token_file() {
-            searched.push(format!("default token file {}", path.display()));
-            match read_token_file(&path, TokenFileSource::DefaultAgent) {
-                Ok(token) if !token.trim().is_empty() => return Ok(token.trim().to_string()),
-                Ok(_) => {}
-                Err(error) => {
-                    searched.push(error.to_string());
-                }
-            }
-        } else {
-            searched.push("default token file (HOME unset)".into());
-        }
-        // Project MCP settings can point to any product's key. A downgraded
-        // session or executor can only use its regular agent credential sources.
-        let search_mcp = std::env::var_os("LOCKYARD_PARENT_CLAIM").is_none()
-            && !executor_environment()
-            && !crate::session_key::is_fallback(url, session)?;
-        if search_mcp {
-            for (config, token_path) in mcp_token_files(url) {
-                searched.push(format!(
-                    "MCP {} -> {}",
-                    config.display(),
-                    token_path.display()
-                ));
-                if let Ok(token) = read_token_file(&token_path, TokenFileSource::ExplicitEnv)
-                    && !token.trim().is_empty()
-                {
-                    return Ok(token.trim().to_string());
-                }
-            }
-        }
-        let mcp_help = if search_mcp {
-            " MCP token-file settings are searched in the project .mcp.json; \
-             for the command line set LOCKYARD_TOKEN_FILE=<path shown below>."
-        } else {
-            ""
-        };
-        Err(Error::Invalid(format!(
-            "no token for the cloud: run `lockyard cloud login`, or set LOCKYARD_TOKEN \
-             or LOCKYARD_TOKEN_FILE.{mcp_help} Looked in: {}",
-            searched.join("; ")
-        )))
+    pub fn token_for_session(url: &str, workspace: &str, session: &str) -> Result<String> {
+        optional_session_token(url, workspace, session)?.ok_or_else(|| Error::Invalid(
+            "no token for the cloud project: run `lockyard cloud login` or bind and set LOCKYARD_TOKEN_FILE".into(),
+        ))
     }
+}
+
+/// The chosen source and its binding result. The source is safe to print even if validation fails.
+pub fn credential_selection(
+    url: &str,
+    workspace: &str,
+    session: &str,
+) -> (&'static str, Result<Option<String>>) {
+    use crate::credentials;
+    match selected_token_file_for(url, workspace, session) {
+        Ok(Some((path, source))) => {
+            let label = match source {
+                TokenFileSource::Claude
+                    if std::env::var_os("LOCKYARD_CLAUDE_TOKEN_FILE")
+                        .is_some_and(|path| !path.is_empty()) =>
+                {
+                    "LOCKYARD_CLAUDE_TOKEN_FILE"
+                }
+                TokenFileSource::Claude => "default Claude file",
+                _ => "LOCKYARD_TOKEN_FILE",
+            };
+            return (label, checked_file(&path, source, url, workspace).map(Some));
+        }
+        Err(error) => return ("token-file selection", Err(error)),
+        Ok(None) => {}
+    }
+    if let Ok(token) = std::env::var("LOCKYARD_TOKEN")
+        && !token.trim().is_empty()
+    {
+        let token = token.trim();
+        let verified = credentials::require_binding(url, workspace, token);
+        return ("LOCKYARD_TOKEN", verified.map(|()| Some(token.to_owned())));
+    }
+    let saved = credentials::project_token(url, workspace);
+    if matches!(saved, Ok(Some(_))) {
+        return ("saved login", saved);
+    }
+    if let Some(path) = default_token_file()
+        && path.exists()
+    {
+        return (
+            "default agent file",
+            checked_file(&path, TokenFileSource::DefaultAgent, url, workspace).map(Some),
+        );
+    }
+    let search_mcp = std::env::var_os("LOCKYARD_PARENT_CLAIM").is_none() && !executor_environment();
+    match crate::session_key::is_fallback(url, workspace, session) {
+        Ok(false) if search_mcp => {
+            if let Some((_, path)) = mcp_token_files(url, workspace)
+                .into_iter()
+                .find(|(_, path)| path.try_exists().unwrap_or(true))
+            {
+                return (
+                    ".mcp.json",
+                    checked_file(&path, TokenFileSource::ExplicitEnv, url, workspace).map(Some),
+                );
+            }
+        }
+        Err(error) => return ("session key state", Err(error)),
+        _ => {}
+    }
+    if saved.is_err() {
+        ("saved login", saved)
+    } else {
+        ("none", Ok(None))
+    }
+}
+
+fn checked_file(
+    path: &Path,
+    source: TokenFileSource,
+    url: &str,
+    workspace: &str,
+) -> Result<String> {
+    let token = read_token_file(path, source)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(Error::Invalid("selected cloud key file is empty".into()));
+    }
+    crate::credentials::require_binding(url, workspace, token)?;
+    Ok(token.to_owned())
+}
+
+pub fn bind_key(path: Option<&Path>, url: &str, workspace: &str) -> Result<()> {
+    let token = match path {
+        Some(path) => read_token_file(path, TokenFileSource::ExplicitEnv)?,
+        None => std::env::var("LOCKYARD_TOKEN")
+            .map_err(|_| Error::Invalid("LOCKYARD_TOKEN is unset or invalid".into()))?,
+    };
+    crate::credentials::bind_in(&crate::credentials::path()?, url, workspace, &token)
 }
 
 /// Diagnostic category only; never contains credential values.
-pub fn token_source(session: &str) -> Result<&'static str> {
-    token_source_for(&std::env::var("LOCKYARD_URL").unwrap_or_default(), session)
-}
-
-pub fn token_source_for(url: &str, session: &str) -> Result<&'static str> {
-    Ok(match selected_token_file_for(url, session)? {
+pub fn token_source_for(url: &str, workspace: &str, session: &str) -> Result<&'static str> {
+    Ok(match selected_token_file_for(url, workspace, session)? {
         Some((_, TokenFileSource::Claude)) => "claude",
         Some((_, TokenFileSource::ExplicitEnv)) => "явный файл",
-        _ if crate::session_key::is_fallback(url, session)? => "agent (fallback: имя занято)",
+        _ if crate::session_key::is_fallback(url, workspace, session)? => {
+            "agent (fallback: имя занято)"
+        }
         _ => "agent",
     })
 }
 
-/// Preserve tokenless daemon access, but never hide an invalid explicitly selected key.
-pub fn optional_session_token(url: &str, session: &str) -> Result<Option<String>> {
-    if selected_token_file_for(url, session)?.is_some()
-        || crate::session_key::is_fallback(url, session)?
-    {
-        Config::token_for_session(url, session).map(Some)
-    } else {
-        Ok(Config::token_for_session(url, session).ok())
-    }
+/// A missing token can use the project daemon. An invalid or foreign one must fail before IPC.
+pub fn optional_session_token(url: &str, workspace: &str, session: &str) -> Result<Option<String>> {
+    credential_selection(url, workspace, session).1
 }
 
 fn selected_token_file(session: &str) -> Result<Option<(PathBuf, TokenFileSource)>> {
@@ -331,17 +291,27 @@ fn claude_session_eligibility(
 
 /// Explain CLI or MCP selection using this environment, without disclosing its values.
 /// Doctor can evaluate MCP conditions without changing the current process's channel.
-pub fn claude_key_reason_for(url: &str, session: &str, mcp: bool) -> Result<&'static str> {
+pub fn claude_key_reason_for(
+    url: &str,
+    workspace: &str,
+    session: &str,
+    mcp: bool,
+) -> Result<&'static str> {
     let mcp_session = mcp.then_some(session);
     if let Err(reason) = claude_session_eligibility(session, mcp_session) {
         return Ok(reason);
     }
-    if crate::session_key::is_fallback(url, session)? {
+    if crate::session_key::is_fallback(url, workspace, session)? {
         return Ok("not selected: session_name_bound fallback to agent key is active");
     }
     Ok(match selected_token_file_in(session, mcp_session) {
-        Ok(Some((_, TokenFileSource::Claude))) => {
-            "selected: session conditions match and Claude key file is private"
+        Ok(Some((path, TokenFileSource::Claude))) => {
+            match checked_file(&path, TokenFileSource::Claude, url, workspace) {
+                Ok(_) => {
+                    "selected: session conditions match and Claude key file is private and bound"
+                }
+                Err(_) => "not selected: the Claude key must be bound to this server and workspace",
+            }
         }
         Ok(_) => "not selected: Claude key file is missing",
         Err(_) => {
@@ -350,10 +320,14 @@ pub fn claude_key_reason_for(url: &str, session: &str, mcp: bool) -> Result<&'st
     })
 }
 
-fn selected_token_file_for(url: &str, session: &str) -> Result<Option<(PathBuf, TokenFileSource)>> {
+fn selected_token_file_for(
+    url: &str,
+    workspace: &str,
+    session: &str,
+) -> Result<Option<(PathBuf, TokenFileSource)>> {
     // Explicit files always win, including after a previous automatic downgrade.
     if std::env::var_os("LOCKYARD_TOKEN_FILE").is_none()
-        && crate::session_key::is_fallback(url, session)?
+        && crate::session_key::is_fallback(url, workspace, session)?
     {
         return Ok(None);
     }
@@ -386,10 +360,10 @@ pub fn claude_token_file() -> Option<PathBuf> {
         .or_else(|| default_token_file().map(|p| p.with_file_name("claude.token")))
 }
 
-pub fn default_agent_token() -> Result<Option<String>> {
+pub fn default_agent_token(url: &str, workspace: &str) -> Result<Option<String>> {
     default_token_file()
         .filter(|path| path.exists())
-        .map(|path| read_token_file(&path, TokenFileSource::DefaultAgent))
+        .map(|path| checked_file(&path, TokenFileSource::DefaultAgent, url, workspace))
         .transpose()
 }
 
@@ -411,18 +385,23 @@ enum TokenFileSource {
 }
 
 /// Search only the current project's MCP settings. Never use an inline host secret.
-pub fn session_token_files(url: &str) -> Vec<std::path::PathBuf> {
-    mcp_token_files(url)
+pub fn session_token_files(url: &str, workspace: &str) -> Vec<std::path::PathBuf> {
+    mcp_token_files(url, workspace)
         .into_iter()
         .map(|(_, path)| path)
         .collect()
 }
 
-fn mcp_token_files(url: &str) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+fn mcp_token_files(url: &str, workspace: &str) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
     let Ok(cwd) = std::env::current_dir() else {
         return Vec::new();
     };
     let root = crate::paths::find_root(&cwd).unwrap_or(cwd);
+    if !Config::load(&root).is_ok_and(|config| {
+        config.url.as_deref() == Some(url) && config.workspace.as_deref() == Some(workspace)
+    }) {
+        return Vec::new();
+    }
     let config = root.join(".mcp.json");
     let Ok(bytes) = fs::read(&config) else {
         return Vec::new();
@@ -455,6 +434,13 @@ fn mcp_token_files(url: &str) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
         };
         if let Some(target) = env.get("LOCKYARD_URL").and_then(serde_json::Value::as_str)
             && target.trim_end_matches('/') != url.trim_end_matches('/')
+        {
+            continue;
+        }
+        if env
+            .get("LOCKYARD_WORKSPACE")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|target| target != workspace)
         {
             continue;
         }
@@ -491,27 +477,39 @@ fn read_token_file(path: &Path, _source: TokenFileSource) -> Result<String> {
         });
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = fs::metadata(path).map_err(|error| {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let failure = |error| {
             Error::Invalid(format!(
                 "cannot read token file {} (LOCKYARD_TOKEN_FILE): {error}",
                 path.display()
             ))
-        })?;
-        // The token is sent as a bearer credential. Refuse files readable by another user or
-        // owned by someone else, matching the private agent-state directory policy.
-        if metadata.mode() & 0o077 != 0 || metadata.uid() != unsafe { libc::geteuid() } {
+        };
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(failure)?;
+        let metadata = file.metadata().map_err(failure)?;
+        if !metadata.is_file()
+            || metadata.mode() & 0o077 != 0
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || (matches!(_source, TokenFileSource::Claude) && metadata.mode() & 0o7777 != 0o600)
+        {
             return Err(Error::Invalid(format!(
                 "token file {} must be owned by this user and private (mode 0600)",
                 path.display()
             )));
         }
-        fs::read_to_string(path).map_err(|error| {
-            Error::Invalid(format!(
-                "cannot read token file {} (LOCKYARD_TOKEN_FILE): {error}",
-                path.display()
-            ))
-        })
+        let mut token = String::new();
+        file.take(1024 * 1024 + 1)
+            .read_to_string(&mut token)
+            .map_err(failure)?;
+        if token.len() > 1024 * 1024 {
+            return Err(Error::Invalid("cloud key file exceeds 1 MiB".into()));
+        }
+        Ok(token)
     }
 }
 
@@ -641,13 +639,21 @@ mod tests {
             std::env::set_var("XDG_CONFIG_HOME", &cfg);
             std::env::set_current_dir(dir.path()).unwrap();
         }
-        let got = Config::token_for("https://example.test");
+        fs::create_dir_all(dir.path().join(DIR_NAME)).unwrap();
+        fs::write(
+            dir.path().join(DIR_NAME).join("config.toml"),
+            "mode='cloud'\nurl='https://example.test'\nworkspace='team'\n",
+        )
+        .unwrap();
+        bind_key(Some(&token_path), "https://example.test", "team").unwrap();
+        bind_key(Some(&owner), "https://example.test", "team").unwrap();
+        let got = Config::token_for_session("https://example.test", "team", "fixture");
         let claude_after = fs::metadata(&claude).unwrap().modified().unwrap();
         // Explicit owner-token via LOCKYARD_TOKEN_FILE must still work.
         unsafe {
             std::env::set_var("LOCKYARD_TOKEN_FILE", &owner);
         }
-        let explicit = Config::token_for("https://example.test");
+        let explicit = Config::token_for_session("https://example.test", "team", "fixture");
         unsafe {
             std::env::set_current_dir(&previous).unwrap();
             match prior_token {
@@ -677,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn token_for_error_lists_only_four_sources() {
+    fn missing_project_key_has_redacted_setup_guidance() {
         let _guard = crate::test_env_lock();
         let dir = tempfile::tempdir().unwrap();
         let previous = std::env::current_dir().unwrap();
@@ -695,7 +701,7 @@ mod tests {
             std::env::set_var("XDG_CONFIG_HOME", dir.path().join("cfg"));
             std::env::set_current_dir(dir.path()).unwrap();
         }
-        let error = Config::token_for("https://example.test")
+        let error = Config::token_for_session("https://example.test", "team", "fixture")
             .unwrap_err()
             .to_string();
         unsafe {
@@ -717,15 +723,10 @@ mod tests {
                 None => std::env::remove_var("XDG_CONFIG_HOME"),
             }
         }
-        assert!(error.contains("Looked in:"), "{error}");
-        let looked = error.split("Looked in: ").nth(1).unwrap_or("");
-        assert!(looked.contains("LOCKYARD_TOKEN"), "{error}");
-        assert!(looked.contains("LOCKYARD_TOKEN_FILE"), "{error}");
-        assert!(looked.contains("credentials"), "{error}");
-        assert!(looked.contains("default token file"), "{error}");
-        assert!(!looked.contains(".mcp.json"), "{error}");
-        assert!(!looked.contains("agent unit"), "{error}");
-        assert!(!looked.contains(".claude.json"), "{error}");
+        assert!(error.contains("lockyard cloud login"), "{error}");
+        assert!(error.contains("LOCKYARD_TOKEN_FILE"), "{error}");
+        assert!(!error.contains("example.test"), "{error}");
+        assert!(!error.contains("missing-credentials.toml"), "{error}");
     }
 
     #[test]

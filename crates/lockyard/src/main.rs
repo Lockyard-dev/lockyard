@@ -188,8 +188,12 @@ fn no_cloud_access_output(cwd: &Path, session: Option<&str>) -> Result<Option<Ou
     let Ok((url, workspace)) = open::endpoint(&config) else {
         return Ok(None);
     };
-    if lockyard_core::config::optional_session_token(&url, session.unwrap_or("lockyard-cli"))?
-        .is_some()
+    if lockyard_core::config::optional_session_token(
+        &url,
+        &workspace,
+        session.unwrap_or("lockyard-cli"),
+    )?
+    .is_some()
     {
         return Ok(None);
     }
@@ -224,7 +228,8 @@ fn no_access_probe_allows_route(
 ) -> bool {
     match result {
         Ok(status) => {
-            status.url.trim_end_matches('/') == url.trim_end_matches('/')
+            status.project_key_binding_v1
+                && status.url.trim_end_matches('/') == url.trim_end_matches('/')
                 && status.workspace == workspace
         }
         // A busy pipe or slow handshake is inconclusive; the command keeps its normal budget.
@@ -418,6 +423,10 @@ fn run(cli: Cli, cwd: &Path) -> Result<Output> {
             open::trust_url(&url)?;
             output(&json!({"trusted": url}), format!("trusted {url}"))
         }
+        Command::Cloud(CloudCommand::BindKey { file, environment }) => {
+            debug_assert!(file.is_some() || environment);
+            run_cloud_bind_key(cwd, file.as_deref())
+        }
         Command::Cloud(CloudCommand::Login { url, no_browser }) => {
             run_cloud_login(cwd, url, no_browser)
         }
@@ -468,16 +477,16 @@ fn run(cli: Cli, cwd: &Path) -> Result<Output> {
                 let root = lockyard_core::paths::find_root(cwd)
                     .ok_or_else(|| Error::Invalid("no Lockyard project found".into()))?;
                 let config = lockyard_core::config::Config::load(&root)?;
-                let (url, _) = open::endpoint(&config)?;
+                let (url, workspace) = open::endpoint(&config)?;
                 open::trusted_url(&url)?;
                 let session = agent
                     .clone()
                     .or_else(env_agent)
                     .unwrap_or_else(|| "lockyard-cli".into());
                 // Reconcile with original credentials and wire bytes; preserve all rows offline.
-                let token = lockyard_core::config::Config::token_for_session(&url, &session)?;
-                let client = lockyard_cloud_client::Client::new(&url, token)?
-                    .with_trusted_replica(open::trusted_drain_replica);
+                let token =
+                    lockyard_core::config::Config::token_for_session(&url, &workspace, &session)?;
+                let client = lockyard_cloud_client::Client::new(&url, token)?;
                 if let Some(selection) = forget_unknown {
                     let count =
                         client.forget_unknown_journal(open::pending_journal_root()?, &selection)?;

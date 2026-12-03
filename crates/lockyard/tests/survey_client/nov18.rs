@@ -355,7 +355,7 @@ fn survey1118_token_output_is_private_raw_atomic_and_never_overwrites_session_ke
 }
 
 #[test]
-fn survey1118_explicit_token_implies_cloud_from_local_config_for_env_and_flag() {
+fn survey1118_explicit_key_cannot_switch_a_local_project_to_cloud() {
     let server = Server::start();
     let dir = cloud_project(&server);
     let runtime = tempfile::tempdir().unwrap();
@@ -386,17 +386,11 @@ fn survey1118_explicit_token_implies_cloud_from_local_config_for_env_and_flag() 
             .arg(runtime.path().join(format!("issued-{flag}")))
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert!(answer.get("raw").is_none());
-        assert!(answer["output_file"].is_string());
-        assert!(!String::from_utf8_lossy(&out.stdout).contains("new-secret-key"));
+        assert!(!out.status.success(), "{out:?}");
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "needs_cloud");
     }
-    assert_eq!(server.seen("POST", "/api/v1/registry/tokens").len(), 2);
+    assert!(server.seen("POST", "/api/v1/registry/tokens").is_empty());
 }
 
 #[test]
@@ -530,12 +524,13 @@ fn survey1118_start_work_reports_idle_deadline_and_renew_auto_extends_hold() {
 }
 
 #[test]
-fn survey1118_explicit_key_finds_ancestor_cloud_config_without_url_env() {
+fn survey1118_explicit_key_keeps_nested_local_store_local() {
     let server = Server::start();
     let dir = cloud_project(&server);
     let runtime = tempfile::tempdir().unwrap();
     let nested = dir.path().join("cloud");
-    std::fs::create_dir_all(nested.join(".lockyard")).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    lockyard_core::Store::init(&nested).unwrap();
     let key = runtime.path().join("explicit-key");
     private_key(&key);
     let trust = binary(dir.path(), runtime.path())
@@ -563,12 +558,8 @@ fn survey1118_explicit_key_finds_ancestor_cloud_config_without_url_env() {
         .arg(runtime.path().join("issued-key"))
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(server.seen("POST", "/api/v1/registry/tokens").len(), 1);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(server.seen("POST", "/api/v1/registry/tokens").is_empty());
 }
 
 #[test]
@@ -1020,7 +1011,6 @@ fn r14_project_mcp_key_is_ignored_after_launcher_cleanup_and_downgrade() {
             server.state.lock().unwrap().survey_agent_bound_session = Some(SESSION.into());
             let first = binary(dir.path(), runtime.path())
                 .env_remove("LOCKYARD_TOKEN")
-                .env_remove("LOCKYARD_CREDENTIALS")
                 .env_remove("LOCKYARD_AGENT")
                 .env_remove("FLEX_RUNNER_NESTED")
                 .env("CLAUDE_CODE_SESSION_ID", SESSION)
@@ -1041,7 +1031,6 @@ fn r14_project_mcp_key_is_ignored_after_launcher_cleanup_and_downgrade() {
             let mut command = binary(dir.path(), runtime.path());
             command
                 .env_remove("LOCKYARD_TOKEN")
-                .env_remove("LOCKYARD_CREDENTIALS")
                 .env_remove("LOCKYARD_AGENT")
                 .env_remove("CLAUDECODE")
                 .env_remove("CLAUDE_CODE_ENTRYPOINT")

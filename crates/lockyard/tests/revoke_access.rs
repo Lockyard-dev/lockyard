@@ -341,10 +341,13 @@ fn equivalent_trailing_slash_url_cannot_bootstrap_a_rotated_signer() {
         format!("mode='cloud'\nurl='{}/'\nworkspace='team'\n", server.url),
     )
     .unwrap();
+    let bindings = root.path().join("bindings.toml");
+    lockyard_core::credentials::bind_in(&bindings, &server.url, "team", "fixture-token").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_lockyard"))
         .current_dir(root.path())
         .env("LOCKYARD_URL", &server.url)
         .env("LOCKYARD_TOKEN", "fixture-token")
+        .env("LOCKYARD_CREDENTIALS", &bindings)
         .env("XDG_STATE_HOME", root.path().join("private-command-state"))
         .env_remove("LOCKYARD_REQUIRE_E2EE")
         .env_remove("LOCKYARD_E2EE_WORKSPACE_ID")

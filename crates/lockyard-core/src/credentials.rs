@@ -2,8 +2,7 @@
 
 //! Where a token lives between runs, once `lockyard cloud login` has one.
 //!
-//! One file for the whole machine, next to the trusted-server list, keyed by server URL so two
-//! workspaces on two servers do not overwrite each other. It is a credential, so it is written
+//! The private login and key binding store, scoped by server URL and workspace. It is written
 //! and read as `0600` and never copied into a project: `.lockyard/config.toml` still refuses a
 //! `token` field.
 
@@ -29,8 +28,131 @@ pub struct Entry {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct File {
+    // Older releases indexed logins by server alone. The server's workspace_id
+    // makes these entries safe to use when the project names the same pair.
     #[serde(default)]
     servers: BTreeMap<String, Server>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    projects: BTreeMap<String, BTreeMap<String, Server>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bindings: BTreeMap<String, Scope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Scope {
+    url: String,
+    workspace: String,
+}
+
+impl Scope {
+    fn new(url: &str, workspace: &str) -> Self {
+        Self {
+            url: key(url),
+            workspace: workspace.to_owned(),
+        }
+    }
+}
+
+pub fn fingerprint(token: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, token.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub const UNBOUND_KEY: &str = "Cloud key has no server/workspace binding. In its original cloud project run `lockyard cloud bind-key --file <key-file>` (or `--environment` for LOCKYARD_TOKEN), or run `lockyard cloud login`.";
+pub const WRONG_PROJECT: &str = "Cloud key belongs to a different server or workspace. Choose a key bound to this project, or run `lockyard cloud login`.";
+
+impl File {
+    fn key_scope(&self, token: &str, expected: &Scope) -> Result<bool> {
+        let mut found = false;
+        let mut check = |scope: &Scope| {
+            if scope != expected {
+                return Err(Error::Invalid(WRONG_PROJECT.into()));
+            }
+            found = true;
+            Ok(())
+        };
+        if let Some(scope) = self.bindings.get(&fingerprint(token)) {
+            check(scope)?;
+        }
+        for (url, server) in &self.servers {
+            if !server.workspace_id.is_empty() && server.token.trim() == token {
+                check(&Scope::new(url, &server.workspace_id))?;
+            }
+        }
+        for (url, workspaces) in &self.projects {
+            for (workspace, server) in workspaces {
+                if server.token.trim() == token {
+                    check(&Scope::new(url, workspace))?;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn register(&mut self, token: &str, scope: Scope) -> Result<()> {
+        if token.is_empty() || scope.url.is_empty() || scope.workspace.is_empty() {
+            return Err(Error::Invalid(
+                "a key binding needs a nonempty key, server and workspace".into(),
+            ));
+        }
+        self.key_scope(token, &scope)?;
+        self.bindings.insert(fingerprint(token), scope);
+        Ok(())
+    }
+}
+
+pub fn require_binding(url: &str, workspace: &str, token: &str) -> Result<()> {
+    if read(&path()?)?.key_scope(token, &Scope::new(url, workspace))? {
+        Ok(())
+    } else {
+        Err(Error::Invalid(UNBOUND_KEY.into()))
+    }
+}
+
+/// A local, explicit assertion by the user or the node's private provisioning profile.
+pub fn bind_in(path: &Path, url: &str, workspace: &str, token: &str) -> Result<()> {
+    let _lock = prepare_update(path)?;
+    let mut file = read(path)?;
+    file.register(token.trim(), Scope::new(url, workspace))?;
+    write(path, &file)
+}
+
+/// Find a saved login for exactly the requested pair. An old entry with a matching
+/// workspace ID already contains binding evidence and needs no rewrite.
+pub fn project_token(url: &str, workspace: &str) -> Result<Option<String>> {
+    project_token_in(&path()?, url, workspace)
+}
+
+fn project_token_in(path: &Path, url: &str, workspace: &str) -> Result<Option<String>> {
+    let file = read(path)?;
+    let scope = Scope::new(url, workspace);
+    let legacy = file.servers.get(&scope.url);
+    let saved = file.projects.get(&scope.url);
+    let entry = saved
+        .and_then(|workspaces| workspaces.get(workspace))
+        .or_else(|| legacy.filter(|entry| entry.workspace_id == workspace));
+    if let Some(entry) = entry {
+        let token = entry.token.trim();
+        if token.is_empty() || !file.key_scope(token, &scope)? {
+            return Err(Error::Invalid(UNBOUND_KEY.into()));
+        }
+        return Ok(Some(token.to_owned()));
+    }
+    if let Some(entry) = legacy
+        && entry.workspace_id.is_empty()
+    {
+        return Err(Error::Invalid(
+            "Saved login has no workspace ID. Run `lockyard cloud login` in the original cloud project."
+                .into(),
+        ));
+    }
+    if legacy.is_some() || saved.is_some_and(|workspaces| !workspaces.is_empty()) {
+        return Err(Error::Invalid(WRONG_PROJECT.into()));
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,8 +299,18 @@ fn write(path: &Path, file: &File) -> Result<()> {
 /// The entry for one server, if there is one.
 pub fn find_in(path: &Path, url: &str) -> Result<Option<Entry>> {
     let file = read(path)?;
-    Ok(file.servers.get(&key(url)).map(|server| Entry {
-        url: key(url),
+    let url = key(url);
+    let entry = file
+        .projects
+        .get(&url)
+        .and_then(|entries| {
+            (entries.len() == 1)
+                .then(|| entries.values().next())
+                .flatten()
+        })
+        .or_else(|| file.servers.get(&url));
+    Ok(entry.map(|server| Entry {
+        url,
         token: server.token.clone(),
         workspace_id: server.workspace_id.clone(),
         workspace_name: server.workspace_name.clone(),
@@ -186,21 +318,26 @@ pub fn find_in(path: &Path, url: &str) -> Result<Option<Entry>> {
     }))
 }
 
-/// Stores one server's token, replacing any earlier one for the same server.
+/// Stores a login, replacing the earlier login for the same pair.
 pub fn save_in(path: &Path, entry: &Entry) -> Result<()> {
-    if entry.token.trim().is_empty() {
-        return Err(Error::Invalid("an empty token is not a login".into()));
-    }
-    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        #[cfg(unix)]
-        fs::create_dir_all(parent)?;
-        #[cfg(windows)]
-        crate::windows::private_dir(parent)?;
-    }
-    let _lock = lock_for_update(path)?;
+    let _lock = prepare_update(path)?;
     let mut file = read(path)?;
-    file.servers.insert(
-        key(&entry.url),
+    let url = key(&entry.url);
+    if entry.token.trim().is_empty() || url.is_empty() || entry.workspace_id.is_empty() {
+        return Err(Error::Invalid(
+            "a login needs a nonempty key, server and workspace".into(),
+        ));
+    }
+    file.key_scope(entry.token.trim(), &Scope::new(&url, &entry.workspace_id))?;
+    if file
+        .servers
+        .get(&url)
+        .is_some_and(|old| old.workspace_id == entry.workspace_id)
+    {
+        file.servers.remove(&url);
+    }
+    file.projects.entry(url).or_default().insert(
+        entry.workspace_id.clone(),
         Server {
             token: entry.token.clone(),
             workspace_id: entry.workspace_id.clone(),
@@ -211,12 +348,22 @@ pub fn save_in(path: &Path, entry: &Entry) -> Result<()> {
     write(path, &file)
 }
 
+fn prepare_update(path: &Path) -> Result<fs::File> {
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        #[cfg(unix)]
+        fs::create_dir_all(parent)?;
+        #[cfg(windows)]
+        crate::windows::private_dir(parent)?;
+    }
+    Ok(lock_for_update(path)?)
+}
+
 /// Drops one server's token. Answers whether there was one.
 pub fn forget_in(path: &Path, url: &str) -> Result<bool> {
     let Some(_lock) = lock_for_removal(path)? else {
         return Ok(false);
     };
-    forget(path, url, read(path)?)
+    forget(path, url, None, read(path)?)
 }
 
 fn lock_for_removal(path: &Path) -> Result<Option<fs::File>> {
@@ -227,11 +374,33 @@ fn lock_for_removal(path: &Path) -> Result<Option<fs::File>> {
     }
 }
 
-fn forget(path: &Path, url: &str, mut file: File) -> Result<bool> {
-    if file.servers.remove(&key(url)).is_none() {
+fn forget(path: &Path, url: &str, workspace: Option<&str>, mut file: File) -> Result<bool> {
+    let url = key(url);
+    let removed = if let Some(workspace) = workspace {
+        let legacy = file
+            .servers
+            .get(&url)
+            .is_some_and(|entry| entry.workspace_id == workspace);
+        if legacy {
+            file.servers.remove(&url);
+        }
+        let mut removed = legacy;
+        if let Some(entries) = file.projects.get_mut(&url) {
+            removed |= entries.remove(workspace).is_some();
+            if entries.is_empty() {
+                file.projects.remove(&url);
+            }
+        }
+        removed
+    } else {
+        let legacy = file.servers.remove(&url);
+        let projects = file.projects.remove(&url);
+        legacy.is_some() || projects.is_some()
+    };
+    if !removed {
         return Ok(false);
     }
-    if file.servers.is_empty() {
+    if file.servers.is_empty() && file.projects.is_empty() && file.bindings.is_empty() {
         match fs::remove_file(path) {
             Ok(()) => {
                 crate::fsio::sync_dir(parent_directory(path))?;
@@ -254,11 +423,19 @@ pub enum Logout {
 
 /// Drops one server's token, or moves the entire private file aside if its TOML is invalid.
 pub fn logout_in(path: &Path, url: &str) -> Result<Logout> {
+    logout_scope_in(path, url, None)
+}
+
+pub fn logout_project_in(path: &Path, url: &str, workspace: &str) -> Result<Logout> {
+    logout_scope_in(path, url, Some(workspace))
+}
+
+fn logout_scope_in(path: &Path, url: &str, workspace: Option<&str>) -> Result<Logout> {
     let Some(_lock) = lock_for_removal(path)? else {
         return Ok(Logout::NoToken);
     };
     match parse(&read_contents(path)?) {
-        Ok(file) => Ok(if forget(path, url, file)? {
+        Ok(file) => Ok(if forget(path, url, workspace, file)? {
             Logout::Removed
         } else {
             Logout::NoToken
@@ -342,6 +519,11 @@ pub fn servers_in(path: &Path) -> Result<Vec<(String, String)>> {
         .servers
         .into_iter()
         .map(|(url, server)| (url, server.workspace_name))
+        .chain(file.projects.into_iter().flat_map(|(url, projects)| {
+            projects
+                .into_values()
+                .map(move |server| (url.clone(), server.workspace_name))
+        }))
         .collect())
 }
 
@@ -393,6 +575,63 @@ mod tests {
             "a trailing slash names the same server"
         );
         assert_eq!(find_in(&path, "https://c.test").unwrap(), None);
+    }
+
+    #[test]
+    fn two_workspace_logins_on_one_server_remain_distinct_and_logout_is_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        let first = entry("https://a.test", "one");
+        let mut second = entry("https://a.test/", "two");
+        second.workspace_id = "w2".into();
+        save_in(&path, &first).unwrap();
+        save_in(&path, &second).unwrap();
+        assert_eq!(
+            project_token_in(&path, &first.url, "w1")
+                .unwrap()
+                .as_deref(),
+            Some("one")
+        );
+        assert_eq!(
+            project_token_in(&path, &first.url, "w2")
+                .unwrap()
+                .as_deref(),
+            Some("two")
+        );
+        assert!(matches!(
+            logout_project_in(&path, &first.url, "w1").unwrap(),
+            Logout::Removed
+        ));
+        assert_eq!(
+            project_token_in(&path, &first.url, "w2")
+                .unwrap()
+                .as_deref(),
+            Some("two")
+        );
+        assert!(project_token_in(&path, &first.url, "w1").is_err());
+    }
+
+    #[test]
+    fn legacy_login_migrates_only_with_the_saved_workspace_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        crate::fsio::replace(
+            &path,
+            b"[servers.\"https://a.test\"]\ntoken = 'fixture-key'\nworkspace_id = 'w1'\nworkspace_name = 'Team'\n",
+            0o600,
+        ).unwrap();
+        assert_eq!(
+            project_token_in(&path, "https://a.test/", "w1")
+                .unwrap()
+                .as_deref(),
+            Some("fixture-key")
+        );
+        assert!(project_token_in(&path, "https://a.test", "Team").is_err());
+        assert_eq!(
+            project_token_in(&path, "https://b.test", "w1").unwrap(),
+            None
+        );
+        assert!(bind_in(&path, "https://a.test", "w2", "fixture-key").is_err());
     }
 
     #[test]
@@ -556,7 +795,7 @@ mod tests {
             });
             let ready = ready.recv_timeout(std::time::Duration::from_secs(5));
             // Remove the last credential while the second writer is at the lock.
-            let result = read(path).and_then(|file| forget(path, removed, file));
+            let result = read(path).and_then(|file| forget(path, removed, None, file));
             drop(lock);
             login.join().unwrap().unwrap();
             ready.unwrap();

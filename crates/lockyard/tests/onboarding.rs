@@ -45,7 +45,8 @@ fn ok(project: &Path, home: &Path, args: &[&str]) -> Value {
 fn doctor_reports_missing_project_as_failure_without_leaking_configuration() {
     let project = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
-    let result = run(project.path(), home.path(), &["doctor", "--json"]);
+    let outside = project.path().ancestors().last().unwrap();
+    let result = run(outside, home.path(), &["doctor", "--json"]);
     assert_eq!(result.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["ok"], false);
@@ -58,6 +59,45 @@ fn doctor_reports_missing_project_as_failure_without_leaking_configuration() {
     );
     assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn codex_setup_omits_project_routing_and_authentication_from_global_mcp() {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    ok(project.path(), home.path(), &["init", "--json"]);
+    let profile = home.path().join(".codex");
+    fs::create_dir(&profile).unwrap();
+    let settings = profile.join("config.toml");
+    fs::write(
+        &settings,
+        r#"
+[mcp_servers.other]
+command = "fixture"
+[mcp_servers.lockyard]
+command = "lockyard"
+args = ["mcp"]
+cwd = "/fixture/project-a"
+env_vars = ["LOCKYARD_URL", "LOCKYARD_TOKEN_FILE", "LOCKYARD_WORKSPACE"]
+[mcp_servers.lockyard.env]
+LOCKYARD_URL = "https://fixture.invalid"
+LOCKYARD_TOKEN_FILE = "/fixture/test-key"
+LOCKYARD_WORKSPACE = "workspace-a"
+"#,
+    )
+    .unwrap();
+    ok(
+        project.path(),
+        home.path(),
+        &["setup", "codex", "--apply", "--json"],
+    );
+    let document: toml::Value = fs::read_to_string(settings).unwrap().parse().unwrap();
+    let servers = document["mcp_servers"].as_table().unwrap();
+    let lockyard = servers["lockyard"].as_table().unwrap();
+    assert_eq!(lockyard.len(), 2);
+    assert_eq!(lockyard["command"].as_str(), Some("lockyard"));
+    assert_eq!(lockyard["args"][0].as_str(), Some("mcp"));
+    assert_eq!(servers["other"]["command"].as_str(), Some("fixture"));
 }
 
 #[test]
@@ -88,6 +128,7 @@ fn doctor_smoke_proves_two_real_agents_conflict_and_recovers_after_release() {
 fn preview_apply_check_remove_preserve_unrelated_servers_and_hooks() {
     let project = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
+    ok(project.path(), home.path(), &["init", "--json"]);
     fs::write(
         project.path().join(".mcp.json"),
         "{\"mcpServers\":{\"other\":{\"command\":\"other\"}}}",
@@ -154,6 +195,7 @@ fn preview_apply_check_remove_preserve_unrelated_servers_and_hooks() {
 fn codex_install_uses_isolated_home_and_keeps_toml_comments() {
     let project = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
+    ok(project.path(), home.path(), &["init", "--json"]);
     let directory = home.path().join(".codex");
     fs::create_dir(&directory).unwrap();
     let path = directory.join("config.toml");
@@ -167,24 +209,11 @@ fn codex_install_uses_isolated_home_and_keeps_toml_comments() {
     );
     assert!(fs::read_to_string(&path).unwrap().starts_with(original));
     let installed: toml::Value = fs::read_to_string(&path).unwrap().parse().unwrap();
-    assert_eq!(
-        installed["mcp_servers"]["lockyard"]["env_vars"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|value| value.as_str().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "LOCKYARD_AGENT",
-            "LOCKYARD_URL",
-            "LOCKYARD_TOKEN_FILE",
-            "LOCKYARD_TOKEN",
-            "LOCKYARD_NODE_CONFIG",
-            "XDG_CONFIG_HOME",
-            "LOCKYARD_REQUIRE_E2EE",
-            "LOCKYARD_E2EE_WORKSPACE_ID"
-        ]
-    );
+    let server = &installed["mcp_servers"]["lockyard"];
+    assert_eq!(server["command"].as_str(), Some("lockyard"));
+    assert_eq!(server["args"][0].as_str(), Some("mcp"));
+    assert!(server.get("env_vars").is_none());
+    assert!(server.get("env").is_none());
     ok(
         project.path(),
         home.path(),
@@ -281,6 +310,7 @@ fn codex_custom_home_is_shared_by_preview_apply_check_doctor_and_remove() {
 fn applying_a_conflicting_server_fails_without_overwriting_it() {
     let project = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
+    ok(project.path(), home.path(), &["init", "--json"]);
     let directory = project.path().join(".cursor");
     fs::create_dir(&directory).unwrap();
     let path = directory.join("mcp.json");

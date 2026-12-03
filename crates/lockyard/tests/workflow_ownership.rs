@@ -244,18 +244,15 @@ fn run(dir: &Path, url: &str) -> Value {
 }
 
 fn run_with_umask(dir: &Path, url: &str, mask: Option<TestMode>) -> Value {
-    // Ignore caller TMPDIR: shared CI ancestors may be group-writable and are deliberately
-    // rejected by private journals. The OS sticky temp root plus tempfile's 0700 child is private.
-    #[cfg(unix)]
-    let runtime_root = Path::new("/tmp").canonicalize().unwrap();
-    #[cfg(not(unix))]
-    let runtime_root = std::env::temp_dir();
-    let runtime = tempfile::tempdir_in(runtime_root).unwrap();
+    let runtime = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+    let bindings = runtime.path().join("bindings.toml");
+    lockyard_core::credentials::bind_in(&bindings, url, "workflow-test", "workflow-test-token")
+        .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_lockyard"));
     command
         .current_dir(dir)
@@ -263,6 +260,7 @@ fn run_with_umask(dir: &Path, url: &str, mask: Option<TestMode>) -> Value {
         .env("LOCKYARD_URL", url)
         .env("LOCKYARD_AGENT", "me")
         .env("LOCKYARD_TOKEN", "workflow-test-token")
+        .env("LOCKYARD_CREDENTIALS", &bindings)
         .env_remove("LOCKYARD_TOKEN_FILE")
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env("XDG_RUNTIME_DIR", runtime.path())

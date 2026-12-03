@@ -1,5 +1,50 @@
 <!-- Copyright 2026 The Lockyard Authors. Licensed under the Apache License, Version 2.0. -->
 
+# Project mode and cloud keys
+
+The project's `.lockyard/config.toml` selects the mode. Local mode is the default.
+A cloud project declares a server URL and a workspace identifier. The workspace
+identifier is the stable ID used by the server, not a display name. Trailing slashes
+in a server URL are ignored. An inherited `LOCKYARD_TOKEN_FILE`, `LOCKYARD_URL` or
+`LOCKYARD_WORKSPACE` cannot switch a local project to cloud or change its pair.
+`LOCKYARD_URL` still grants explicit trust to a matching server URL. The private
+`lockyard cloud trust` list also grants URL trust.
+
+Before CLI, MCP, hooks or an agent use a selected bearer, the client checks that
+the key belongs to the configured pair. A mismatched key fails before HTTP or
+coordination requests to the agent. Agent requests carry both the server and
+workspace, and a new client requires a daemon that attests to checking key
+bindings. Restart an existing agent after upgrading. URL trust and the required
+workspace encryption policy still apply. A bearer cannot follow a pending drain
+request to a different origin. Reconcile with a key bound to the intended server.
+
+`lockyard cloud login` stores a login for the workspace ID returned by the
+server. A legacy login with that same ID and URL works without a migration
+command. A global file or inline key with no binding requires a one-time command
+from the original cloud project:
+
+```sh
+lockyard cloud bind-key --file "$LOCKYARD_TOKEN_FILE"
+lockyard cloud bind-key --file ~/.config/lockyard/claude.token
+lockyard cloud bind-key --environment
+```
+
+Use the command for the source you actually use. An existing default agent key
+uses the same `--file` command. With XDG configuration use the corresponding
+path under `XDG_CONFIG_HOME`. The command records the binding locally and
+does not contact a server or print the key. After binding, an explicit file
+retains precedence and Claude sessions still select their eligible Claude key.
+Replacing a key file with a new key requires binding the new key.
+
+Global Codex installation configures the command and arguments and removes
+project-specific settings from that entry. Managed node jobs provision the
+repository bearer for the server and workspace in the private node profile.
+The relay credential remains separate. Doctor reports the sources of mode,
+server, workspace and key selection without including the values, key paths or
+fingerprints. The client-specific and smoke variants check these settings
+locally. Ordinary doctor can probe a trusted server after validating the key
+binding.
+
 # Task search
 
 ```sh

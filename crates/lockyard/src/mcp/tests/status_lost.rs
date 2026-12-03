@@ -125,6 +125,7 @@ fn compact_cloud_status_preserves_other_fields_when_lost_is_unavailable() {
             Some("worker"),
             10_000_000,
             "",
+            "",
         )
         .unwrap()
     };
@@ -157,6 +158,7 @@ fn compact_cloud_status_preserves_work_when_optional_unread_is_unavailable() {
         ),
         Some("worker"),
         10_000_000,
+        "",
         "",
     )
     .unwrap();

@@ -100,7 +100,7 @@ fn agent_incoming_requests(root: &Path, session: &str, budget: Duration) -> Inco
     let Ok((url, workspace)) = open::endpoint(&config) else {
         return IncomingFetch::Unknown;
     };
-    let Ok(token) = lockyard_core::config::optional_session_token(&url, session) else {
+    let Ok(token) = lockyard_core::config::optional_session_token(&url, &workspace, session) else {
         return IncomingFetch::Unknown;
     };
     let credential = token
@@ -305,8 +305,8 @@ fn render_status(
     }
     if cloud
         && let Ok(config) = lockyard_core::config::Config::load(root)
-        && let Some(url) = config.url.as_deref()
-        && let Some(role) = open::default_token_role(url, Duration::from_millis(300))
+        && let Ok((url, workspace)) = open::endpoint(&config)
+        && let Some(role) = open::default_token_role(&url, &workspace, Duration::from_millis(300))
         && matches!(role.as_str(), "lead" | "owner")
     {
         data["default_token_role"] = json!(role);
@@ -314,8 +314,11 @@ fn render_status(
     }
     if cloud {
         let config = lockyard_core::config::Config::load(root)?;
-        let source =
-            lockyard_core::config::token_source_for(config.url.as_deref().unwrap_or(""), session)?;
+        let source = lockyard_core::config::token_source_for(
+            config.url.as_deref().unwrap_or(""),
+            config.workspace.as_deref().unwrap_or(""),
+            session,
+        )?;
         data["token_source"] = json!(source);
         lines.push(format!("key: {source}"));
     }

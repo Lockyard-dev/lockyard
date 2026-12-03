@@ -378,6 +378,9 @@ fn run_cloud(
         );
     }
     let (url, workspace) = crate::open::endpoint(config)?;
+    if let Err(error) = lockyard_core::config::optional_session_token(&url, &workspace, agent) {
+        return deny_unchecked_edit(tool, event, &error.to_string(), out);
+    }
     let Some(mut port) = cloud::connect(&url, &workspace, agent, root, tool) else {
         // Fail closed: without the agent there is no zone mirror, so an edit cannot be allowed.
         return deny_cloud_unavailable(tool, event, out);

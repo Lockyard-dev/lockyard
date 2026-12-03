@@ -419,17 +419,30 @@ impl Executor {
             .filter_map(|name| std::env::var_os(name).map(|value| (name.clone(), value)))
             .collect::<Vec<_>>();
         stage_forwarded_environment(&job_dir, forwarded, &mut secrets)?;
-        if let Some(path) = repo
-            .cloud
-            .as_ref()
-            .and_then(|cloud| cloud.token_file.as_ref())
+        if let Some(cloud) = &repo.cloud
+            && let Some(path) = &cloud.token_file
         {
             let token = read_private_token(path)?;
             let value =
                 String::from_utf8(token).map_err(|_| ExecutorError("invalid_token_file"))?;
+            let private = job_dir.join("runtime-secrets");
+            private_dir(&private)?;
+            lockyard_core::credentials::bind_in(
+                &private.join(".project-key-bindings.toml"),
+                &cloud.url,
+                &cloud.workspace,
+                &value,
+            )
+            .map_err(|_| ExecutorError("project_key_binding_failed"))?;
             stage_forwarded_environment(
                 &job_dir,
-                vec![("LOCKYARD_TOKEN".into(), value.into())],
+                vec![
+                    ("LOCKYARD_TOKEN".into(), value.into()),
+                    (
+                        "LOCKYARD_CREDENTIALS".into(),
+                        "/run/lockyard-secrets/.project-key-bindings.toml".into(),
+                    ),
+                ],
                 &mut secrets,
             )?;
         }
@@ -475,7 +488,7 @@ impl Executor {
                 "mcp_servers.lockyard.command={}",
                 serde_json::to_string(program).unwrap()
             ));
-            command.args(["-c", "mcp_servers.lockyard.args=[\"mcp\"]", "-c", "mcp_servers.lockyard.env_vars=[\"LOCKYARD_AGENT\",\"LOCKYARD_URL\",\"LOCKYARD_TOKEN_FILE\",\"LOCKYARD_TOKEN\",\"XDG_CONFIG_HOME\",\"LOCKYARD_REQUIRE_E2EE\",\"LOCKYARD_E2EE_WORKSPACE_ID\",\"LOCKYARD_NODE_CONFIG\",\"LOCKYARD_WORKFLOW_INPUTS_FILE\"]"]);
+            command.args(["-c", "mcp_servers.lockyard.args=[\"mcp\"]", "-c", "mcp_servers.lockyard.env_vars=[\"LOCKYARD_AGENT\",\"LOCKYARD_URL\",\"LOCKYARD_TOKEN_FILE\",\"LOCKYARD_TOKEN\",\"LOCKYARD_CREDENTIALS\",\"XDG_CONFIG_HOME\",\"LOCKYARD_REQUIRE_E2EE\",\"LOCKYARD_E2EE_WORKSPACE_ID\",\"LOCKYARD_NODE_CONFIG\",\"LOCKYARD_WORKFLOW_INPUTS_FILE\"]"]);
             command.args(&spec.arguments).arg("--");
         } else {
             command.args(&spec.arguments);

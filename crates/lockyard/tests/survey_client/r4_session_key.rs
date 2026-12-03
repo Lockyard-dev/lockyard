@@ -466,12 +466,13 @@ fn survey1118_r4_fallback_uses_normal_agent_source_order_before_any_write() {
                     &lockyard_core::credentials::Entry {
                         url: server.url.clone(),
                         token: "test-token".into(),
-                        workspace_id: "test".into(),
+                        workspace_id: "team".into(),
                         workspace_name: "test".into(),
                         role: "agent".into(),
                     },
                 )
                 .unwrap();
+                lockyard_core::credentials::bind_in(&credentials, &server.url, "team", "claude-test-token").unwrap();
                 cmd.env("LOCKYARD_CREDENTIALS", credentials);
             }
             "mcp-file" => {
@@ -482,14 +483,6 @@ fn survey1118_r4_fallback_uses_normal_agent_source_order_before_any_write() {
             }
             _ => {}
         }
-        cmd.env(
-            "LOCKYARD_CREDENTIALS",
-            if source == "credentials" {
-                runtime.path().join("credentials.toml")
-            } else {
-                runtime.path().join("missing-credentials")
-            },
-        );
         let out = cmd
             .args(["--json", "zone", "claim", "src/r4"])
             .output()
@@ -498,7 +491,7 @@ fn survey1118_r4_fallback_uses_normal_agent_source_order_before_any_write() {
         assert_eq!(claude_attempts(&server), 1);
         if source == "mcp-file" {
             assert!(!out.status.success());
-            assert!(String::from_utf8_lossy(&out.stderr).contains("no token for the cloud"));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("no token for the cloud project"));
             assert!(writes.is_empty());
             continue;
         }
