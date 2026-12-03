@@ -236,7 +236,13 @@ fn cancellation_and_launch_have_one_serialized_decision() {
     never.args(["-c", "touch -- \"$1\"", "test"]).arg(&marker);
     assert!(
         executor
-            .commit_launch(&first.id, &first.cancel, &first_dir, &mut never)
+            .commit_launch(
+                &first.id,
+                &first.cancel,
+                Instant::now(),
+                &first_dir,
+                &mut never
+            )
             .unwrap()
             .is_none()
     );
@@ -257,7 +263,13 @@ fn cancellation_and_launch_have_one_serialized_decision() {
     let mut process = Command::new("/bin/sleep");
     process.arg("2");
     let (mut child, durable) = executor2
-        .commit_launch(&second.id, &second.cancel, &second_dir, &mut process)
+        .commit_launch(
+            &second.id,
+            &second.cancel,
+            Instant::now() + Duration::from_secs(10),
+            &second_dir,
+            &mut process,
+        )
         .unwrap()
         .unwrap();
     assert!(durable);

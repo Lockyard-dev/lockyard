@@ -41,6 +41,7 @@ impl Executor {
         &self,
         id: &str,
         cancel: &AtomicBool,
+        setup_deadline: Instant,
         job_dir: &Path,
         command: &mut Command,
     ) -> Result<Option<(std::process::Child, bool)>> {
@@ -62,6 +63,9 @@ impl Executor {
             persist(&self.inner.config.state_dir, &entry.record)?;
             self.inner.worker_signal.notify();
             return Ok(None);
+        }
+        if Instant::now() >= setup_deadline {
+            return Err(ExecutorError("setup_timed_out"));
         }
         let child = command
             .spawn()
@@ -290,10 +294,10 @@ impl Executor {
                 .ok_or(ExecutorError("result_revision_unknown"))?,
         )?;
         check_execution_identity_paths(&self.inner.config)?;
-        let mut secrets = Vec::new();
-        if let Some(cloud) = &repo.cloud {
-            stage_repository_token(&self.inner.config.state_dir, &job_dir, cloud, &mut secrets)?;
-        }
+        let repository_token = match &repo.cloud {
+            Some(cloud) => validate_repository_token(&self.inner.config.state_dir, cloud)?,
+            None => None,
+        };
         let worktree = job_dir.join("worktree");
         let private_git = job_dir.join("repository.git");
         private_dir_new(&job_dir.join("runtime-config"))?;
@@ -326,13 +330,13 @@ impl Executor {
             setup.process_group(0);
         }
         let mut setup = setup.spawn().map_err(io_error)?;
-        let setup_started = Instant::now();
-        let setup_timeout = Duration::from_secs(
+        let timeout = Duration::from_secs(
             spec.timeout_seconds
                 .unwrap_or(self.inner.config.limits.max_timeout_seconds),
         );
+        let setup_deadline = Instant::now() + timeout;
         let output = loop {
-            if cancel.load(Ordering::SeqCst) || setup_started.elapsed() >= setup_timeout {
+            if cancel.load(Ordering::SeqCst) || Instant::now() >= setup_deadline {
                 terminate_group(setup.id());
                 let _ = setup.wait();
                 self.update(id, |record| {
@@ -366,6 +370,9 @@ impl Executor {
             })?;
             return Ok(());
         }
+        if Instant::now() >= setup_deadline {
+            return Err(ExecutorError("setup_timed_out"));
+        }
         let name = format!("lockyard-{}-{id}", self.inner.config.node_id);
         self.verify_owner_approval(
             spec,
@@ -393,7 +400,7 @@ impl Executor {
             &job_dir,
             &runner.secrets,
             &protected,
-            Instant::now() + Duration::from_secs(30).min(setup_timeout),
+            setup_deadline.min(Instant::now() + Duration::from_secs(30)),
             &cancel,
         )
         .map_err(|error| {
@@ -411,7 +418,7 @@ impl Executor {
                 .map_err(|_| ExecutorError("delegation_unavailable"))?;
             self.store_delegation(id, lease)?;
         }
-        secrets.extend(key_bytes);
+        let mut secrets: Vec<Vec<u8>> = key_bytes.into_iter().collect();
         secrets.extend(
             resolved_secrets
                 .iter()
@@ -423,6 +430,9 @@ impl Executor {
             .filter_map(|name| std::env::var_os(name).map(|value| (name.clone(), value)))
             .collect::<Vec<_>>();
         stage_forwarded_environment(&job_dir, forwarded, &mut secrets)?;
+        if let (Some(cloud), Some(value)) = (&repo.cloud, repository_token) {
+            stage_repository_token(&job_dir, cloud, value, &mut secrets)?;
+        }
         // Compile once before launching the workload; both output threads share the automaton.
         let log_matcher = Arc::new(CredentialMatcher::new(&secrets)?);
         let mut command = container_command(
@@ -502,7 +512,8 @@ impl Executor {
                 .as_deref()
                 .ok_or(ExecutorError("result_revision_unknown"))?,
         )?;
-        let Some((mut child, durable)) = self.commit_launch(id, &cancel, &job_dir, &mut command)?
+        let Some((mut child, durable)) =
+            self.commit_launch(id, &cancel, setup_deadline, &job_dir, &mut command)?
         else {
             return Ok(());
         };
@@ -578,10 +589,6 @@ impl Executor {
             }
         };
         let started = Instant::now();
-        let timeout = Duration::from_secs(
-            spec.timeout_seconds
-                .unwrap_or(self.inner.config.limits.max_timeout_seconds),
-        );
         let mut final_state = JobState::Succeeded;
         let status = loop {
             if cancel.load(Ordering::SeqCst) || started.elapsed() >= timeout {

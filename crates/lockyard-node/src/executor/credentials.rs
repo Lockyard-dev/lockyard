@@ -91,46 +91,53 @@ pub(super) fn stage_forwarded_environment(
     Ok(())
 }
 
-pub(super) fn stage_repository_token(
+pub(super) fn validate_repository_token(
     state_dir: &Path,
+    cloud: &CloudConfig,
+) -> Result<Option<String>> {
+    let Some(path) = &cloud.token_file else {
+        return Ok(None);
+    };
+    let value = String::from_utf8(read_private_token(path)?)
+        .map_err(|_| ExecutorError("invalid_token_file"))?;
+    // The operator provisions this store independently of repository profiles.
+    // Keep the validated bytes so a replaced file cannot change them mid-setup.
+    lockyard_core::credentials::require_binding_in(
+        &state_dir.join("cloud-credential-bindings.toml"),
+        &cloud.url,
+        &cloud.workspace,
+        &value,
+    )
+    .map_err(|_| ExecutorError(ExecutorError::CLOUD_TOKEN_BINDING_REQUIRED))?;
+    Ok(Some(value))
+}
+
+pub(super) fn stage_repository_token(
     job_dir: &Path,
     cloud: &CloudConfig,
+    value: String,
     secrets: &mut Vec<Vec<u8>>,
 ) -> Result<()> {
-    if let Some(path) = &cloud.token_file {
-        let token = read_private_token(path)?;
-        let value = String::from_utf8(token).map_err(|_| ExecutorError("invalid_token_file"))?;
-        // This store is provisioned by the operator, independently of repository profiles.
-        // Check and stage the same bytes so a replaced token file cannot change them mid-setup.
-        lockyard_core::credentials::require_binding_in(
-            &state_dir.join("cloud-credential-bindings.toml"),
-            &cloud.url,
-            &cloud.workspace,
-            &value,
-        )
-        .map_err(|_| ExecutorError(ExecutorError::CLOUD_TOKEN_BINDING_REQUIRED))?;
-        let private = job_dir.join("runtime-secrets");
-        private_dir(&private)?;
-        lockyard_core::credentials::bind_in(
-            &private.join(".project-key-bindings.toml"),
-            &cloud.url,
-            &cloud.workspace,
-            &value,
-        )
-        .map_err(|_| ExecutorError("project_key_binding_failed"))?;
-        stage_forwarded_environment(
-            job_dir,
-            vec![
-                ("LOCKYARD_TOKEN".into(), value.into()),
-                (
-                    "LOCKYARD_CREDENTIALS".into(),
-                    "/run/lockyard-secrets/.project-key-bindings.toml".into(),
-                ),
-            ],
-            secrets,
-        )?;
-    }
-    Ok(())
+    let private = job_dir.join("runtime-secrets");
+    private_dir(&private)?;
+    lockyard_core::credentials::bind_in(
+        &private.join(".project-key-bindings.toml"),
+        &cloud.url,
+        &cloud.workspace,
+        &value,
+    )
+    .map_err(|_| ExecutorError("project_key_binding_failed"))?;
+    stage_forwarded_environment(
+        job_dir,
+        vec![
+            ("LOCKYARD_TOKEN".into(), value.into()),
+            (
+                "LOCKYARD_CREDENTIALS".into(),
+                "/run/lockyard-secrets/.project-key-bindings.toml".into(),
+            ),
+        ],
+        secrets,
+    )
 }
 
 pub(super) fn create_runtime_key(job_dir: &Path, context: &WorkspaceKeyContext) -> Result<Vec<u8>> {

@@ -14,6 +14,9 @@ Before CLI, MCP, hooks or an agent use a selected bearer, the client checks that
 the key belongs to the configured pair. A mismatched key fails before HTTP or
 coordination requests to the agent. The daemon requires its server URL and workspace
 on every working IPC request. Unscoped Ping remains available for diagnostics.
+A local agent using an Agent key continues to serve processes running as the same
+user without separate key confirmation, as decided by the owner, and every
+working IPC request must include the server URL and workspace.
 Older clients that omit the URL receive an upgrade error. Upgrade the client and
 restart the agent together. URL trust and the required workspace encryption policy
 still apply. On `drain_instance_mismatch`, ask the server operator to check the

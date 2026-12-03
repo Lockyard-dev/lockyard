@@ -2006,3 +2006,6 @@ raise RuntimeError('runtime did not enforce the configured memory bound')
     assert!(result.result_manifest.is_some());
     assert!(result.patch_error.is_none(), "{result:?}");
 }
+
+#[path = "executor/repository_bearer.rs"]
+mod repository_bearer;
