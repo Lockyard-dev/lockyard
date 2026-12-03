@@ -35,11 +35,20 @@ fn configure(root: &Path, url: &str, workspace: &str) {
 }
 
 fn invoke(root: &Path, surface: Option<Surface>) -> Value {
+    invoke_target(
+        root,
+        surface,
+        json!({"kind":"token","token_id":TARGET}),
+        ["token", TARGET],
+    )
+}
+
+fn invoke_target(root: &Path, surface: Option<Surface>, target: Value, args: [&str; 2]) -> Value {
     if let Some(surface) = surface {
         let reply = crate::mcp::handle(
             &json!({
                 "jsonrpc":"2.0", "id":1, "method":"tools/call",
-                "params":{"name":"revoke_access", "arguments":{"target":{"kind":"token","token_id":TARGET}}}
+                "params":{"name":"revoke_access", "arguments":{"target":target}}
             }),
             None,
             root,
@@ -49,7 +58,7 @@ fn invoke(root: &Path, surface: Option<Surface>) -> Value {
         assert_eq!(reply["result"]["isError"], true, "{reply}");
         reply["result"]["structuredContent"].clone()
     } else {
-        let cli = Cli::try_parse_from(["lockyard", "revoke", "token", TARGET, "--json"]).unwrap();
+        let cli = Cli::try_parse_from(["lockyard", "revoke", args[0], args[1], "--json"]).unwrap();
         let output = crate::run(cli, root).unwrap();
         let exit = if output.json["cloud_committed"] == true {
             2
@@ -198,6 +207,7 @@ fn revoke_preflight_uses_the_durable_outcome() {
                 path: "/api/v1/revocations".into(),
                 origin: URL.into(),
                 workspace_id: WORKSPACE_ID.into(),
+                workspace_label: Some("team".into()),
                 key: "test-key".into(),
                 body,
                 created_at_ms: crate::now_ms(),
@@ -233,44 +243,135 @@ fn revoke_preflight_uses_the_durable_outcome() {
             lockyard_core::fsio::replace(&path, b"damaged", 0o600).unwrap();
             expect(Value::Null, "revocation_commit_unknown", Value::Null);
 
-            use lockyard_cloud_client::revocations::{
-                RevocationEntry, RevocationPage, SignedDocument,
-            };
-            let payload = serde_json::to_vec(&RevocationPage {
-                schema: 1,
-                workspace_id: WORKSPACE_ID.into(),
-                from_epoch: 0,
-                epoch: 1,
-                snapshot_id: "22222222-2222-4222-8222-222222222222".into(),
-                issued_at_ms: pending.created_at_ms as u64,
-                valid_until_ms: pending.created_at_ms as u64 + 60_000,
-                nonce: String::new(),
-                page_index: 0,
-                next_cursor: None,
-                entries: vec![RevocationEntry {
-                    epoch: 1,
-                    ordinal: 0,
-                    target,
-                    revoked_at_ms: pending.created_at_ms as u64,
-                }],
-            })
-            .unwrap();
-            let mut signed = b"lockyard-revocations-v1\0".to_vec();
-            signed.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-            signed.extend_from_slice(&payload);
-            pending.receipt = Some(RevocationReceipt {
-                epoch: 1,
-                already_revoked: false,
-                document: SignedDocument {
-                    version: 1,
-                    algorithm: "Ed25519".into(),
-                    key_id: trust.key_id,
-                    payload: base64(&payload),
-                    signature: base64(key.sign(&signed).as_ref()),
-                },
-            });
+            pending.receipt = Some(signed_receipt(target, &key, pending.created_at_ms));
             save(&path, &pending).unwrap();
             expect(json!(true), credentials::UNBOUND_KEY_CODE, json!(1));
+            configure(root, URL, "another-team");
+            expect(Value::Null, "revocation_commit_unknown", Value::Null);
+            configure(root, URL, "team");
+            pending.workspace_label = None;
+            save(&path, &pending).unwrap();
+            expect(Value::Null, "revocation_commit_unknown", Value::Null);
+            configure(root, URL, WORKSPACE_ID);
+            expect(json!(true), credentials::UNBOUND_KEY_CODE, json!(1));
+        },
+    );
+}
+
+fn signed_receipt(
+    target: RevocationTarget,
+    key: &ring::signature::Ed25519KeyPair,
+    created_at_ms: i64,
+) -> RevocationReceipt {
+    use lockyard_cloud_client::revocations::{RevocationEntry, RevocationPage, SignedDocument};
+    use ring::signature::KeyPair;
+    let payload = serde_json::to_vec(&RevocationPage {
+        schema: 1,
+        workspace_id: WORKSPACE_ID.into(),
+        from_epoch: 0,
+        epoch: 1,
+        snapshot_id: "22222222-2222-4222-8222-222222222222".into(),
+        issued_at_ms: created_at_ms as u64,
+        valid_until_ms: created_at_ms as u64 + 60_000,
+        nonce: String::new(),
+        page_index: 0,
+        next_cursor: None,
+        entries: vec![RevocationEntry {
+            epoch: 1,
+            ordinal: 0,
+            target,
+            revoked_at_ms: created_at_ms as u64,
+        }],
+    })
+    .unwrap();
+    let mut signed = b"lockyard-revocations-v1\0".to_vec();
+    signed.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    signed.extend_from_slice(&payload);
+    RevocationReceipt {
+        epoch: 1,
+        already_revoked: false,
+        document: SignedDocument {
+            version: 1,
+            algorithm: "Ed25519".into(),
+            key_id: digest(key.public_key().as_ref()),
+            payload: base64(&payload),
+            signature: base64(key.sign(&signed).as_ref()),
+        },
+    }
+}
+
+#[test]
+fn signed_cert_pin_receipt_is_scoped_to_the_configured_workspace() {
+    check_in_clean_process(
+        "revoke_access::tests::signed_cert_pin_receipt_is_scoped_to_the_configured_workspace",
+        |root| {
+            use ring::signature::KeyPair;
+            let state = root.join(".lockyard/private-revocations");
+            private_directory(&state).unwrap();
+            let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+            let public_key = key.public_key().as_ref();
+            let trust = RevocationTrust {
+                workspace_id: WORKSPACE_ID.into(),
+                key_id: digest(public_key),
+                public_key: hex(public_key),
+                server_origin: URL.into(),
+            };
+            save(
+                &state.join(format!("trust-{}.json", digest(URL.as_bytes()))),
+                &trust,
+            )
+            .unwrap();
+            let fingerprint = "ab".repeat(32);
+            let target = RevocationTarget::CertPin {
+                certificate_sha256: fingerprint.clone(),
+            };
+            let body = json!({"target":target,"reason_code":"owner_request"}).to_string();
+            let identity = digest(format!("{URL}\n{WORKSPACE_ID}\n{body}").as_bytes());
+            let now = crate::now_ms();
+            let pending = Pending {
+                version: 1,
+                protocol: 1,
+                path: "/api/v1/revocations".into(),
+                origin: URL.into(),
+                workspace_id: WORKSPACE_ID.into(),
+                workspace_label: None,
+                key: "cert-pin-fixture".into(),
+                body,
+                created_at_ms: now,
+                attempted: true,
+                receipt: Some(signed_receipt(target.clone(), &key, now)),
+            };
+            save(&state.join(format!("{identity}.json")), &pending).unwrap();
+            TRANSPORT.set(Some(
+                ureq::builder()
+                    .middleware(|_: ureq::Request, _: ureq::MiddlewareNext<'_>| {
+                        panic!("workspace preflight must finish before HTTP")
+                    })
+                    .build(),
+            ));
+
+            for surface in [None, Some(Surface::Compact), Some(Surface::Full)] {
+                let invoke =
+                    || invoke_target(root, surface, json!(target), ["cert-pin", &fingerprint]);
+                configure(root, URL, WORKSPACE_ID);
+                let original = invoke();
+                assert_eq!(original["cloud_committed"], true, "{original}");
+                assert_eq!(original["epoch"], 1);
+                configure(root, URL, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+                let other = invoke();
+                assert_eq!(other["cloud_committed"], false, "{other}");
+                assert!(other["epoch"].is_null());
+                assert_eq!(other["code"], "revocation_signer_untrusted");
+
+                // If B has its own in-flight operation, stale trust for A cannot prove a refusal.
+                let id_b = operation_id(URL, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", &pending.body);
+                let lock = operation_lock(&state.join(format!("{id_b}.lock"))).unwrap();
+                let busy = invoke();
+                assert!(busy["cloud_committed"].is_null());
+                assert!(busy["epoch"].is_null());
+                assert_eq!(busy["code"], "revocation_commit_unknown");
+                drop(lock);
+            }
         },
     );
 }

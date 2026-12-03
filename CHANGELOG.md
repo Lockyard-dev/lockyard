@@ -7,6 +7,9 @@ All notable changes to Lockyard are recorded here. The format follows
 
 ## [0.3.21] - 2026-12-01
 
+- Verify the configured workspace and signer before reporting a saved revocation receipt in the CLI and both MCP catalogs. A legacy receipt for an unverified workspace label yields an unknown outcome.
+- Repair unusable server URLs for the same key and workspace in saved logins and explicit key bindings.
+- Remove project-specific environment names from Codex MCP settings regardless of case, including forwarded names in `env_vars`.
 - On Windows, after upgrading Lockyard, restart the running agent service with `lockyard agent uninstall` followed by `lockyard agent install` from the Cloud project with `LOCKYARD_TOKEN_FILE` set.
 - Bind cloud keys and project mode to the configured server and workspace (LY-0073). Refuse foreign or unbound keys before sending requests, and report configuration sources in doctor without disclosing credential values. Existing unscoped files can be registered with `lockyard cloud bind-key` from their original project. Reapplying Codex setup removes project credentials and routing parameters from its global entry.
 - Verify managed-node token files against operator-provisioned server/workspace bindings before launch. Require the full target on working agent IPC requests, while keeping diagnostic Ping available. Document how to verify and archive unresolved drains from the original journal (LY-0073).

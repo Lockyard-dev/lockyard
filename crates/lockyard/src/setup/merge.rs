@@ -385,7 +385,7 @@ pub fn clear_global_codex_project_settings(document: &mut toml_edit::DocumentMut
 fn clear_codex_project_settings(server: &mut dyn toml_edit::TableLike) -> bool {
     let project_env = |name: &str| {
         matches!(
-            name,
+            name.to_ascii_uppercase().as_str(),
             "LOCKYARD_URL"
                 | "LOCKYARD_WORKSPACE"
                 | "LOCKYARD_TOKEN"

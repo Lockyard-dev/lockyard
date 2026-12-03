@@ -81,12 +81,25 @@ struct Pending {
     path: String,
     origin: String,
     workspace_id: String,
+    // A project may select its workspace by label instead of the signer's UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_label: Option<String>,
     key: String,
     body: String,
     created_at_ms: i64,
     /// Persisted before handing bytes to HTTP. A crash preserves an uncertain write.
     attempted: bool,
     receipt: Option<RevocationReceipt>,
+}
+impl Pending {
+    fn matches_operation(&self, url: &str, workspace_id: &str, body: &str) -> bool {
+        self.version == 1
+            && self.protocol == 1
+            && self.path == "/api/v1/revocations"
+            && self.origin == url
+            && self.workspace_id == workspace_id
+            && self.body == body
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Direct {
@@ -199,6 +212,10 @@ fn try_execute(
             ));
         }
     };
+    let normalized_workspace = workspace.to_ascii_lowercase();
+    let workspace_id = lockyard_core::catalog::canonical_workspace_id(&normalized_workspace)
+        .then_some(normalized_workspace.as_str());
+    let scope = Some((url.as_str(), workspace_id));
     let (node_trust, peers) = match node_context(node_config.as_deref()) {
         Ok(context) => context,
         Err(error) => {
@@ -206,7 +223,7 @@ fn try_execute(
                 error.kind(),
                 vec![],
                 &directory,
-                Some(&url),
+                scope,
                 &body,
             ));
         }
@@ -218,18 +235,21 @@ fn try_execute(
         let path = directory.join(format!("trust-{}.json", digest(url.as_bytes())));
         read_private_json::<RevocationTrust>(&path).ok()
     };
-    let Some(trust) = trust.filter(|trust| trust.server_origin == url && trust.validate().is_ok())
-    else {
+    let Some(trust) = trust.filter(|trust| {
+        trust.server_origin == url
+            && workspace_id.is_none_or(|id| trust.workspace_id == id)
+            && trust.validate().is_ok()
+    }) else {
         return Ok(unscoped_failure(
             "revocation_signer_untrusted",
             peers,
             &directory,
-            Some(&url),
+            scope,
             &body,
         ));
     };
     private_directory(&directory)?;
-    let identity = digest(format!("{url}\n{}\n{body}", trust.workspace_id).as_bytes());
+    let identity = operation_id(&url, &trust.workspace_id, &body);
     let _lock = operation_lock(&directory.join(format!("{identity}.lock")))?;
     let pending_path = directory.join(format!("{identity}.json"));
     let mut pending = match read_private_json::<Pending>(&pending_path) {
@@ -240,6 +260,7 @@ fn try_execute(
             path: "/api/v1/revocations".into(),
             origin: trust.server_origin.clone(),
             workspace_id: trust.workspace_id.clone(),
+            workspace_label: None,
             key: lockyard_cloud_client::ulid(),
             body: body.clone(),
             created_at_ms: crate::now_ms(),
@@ -248,17 +269,16 @@ fn try_execute(
         },
         Err(error) => return Err(error),
     };
-    if pending.version != 1
-        || pending.protocol != 1
-        || pending.path != "/api/v1/revocations"
-        || pending.origin != trust.server_origin
-        || pending.workspace_id != trust.workspace_id
-        || pending.body != body
-    {
+    if !pending.matches_operation(&url, &trust.workspace_id, &body) {
         return Ok(failed("idempotency_conflict", None, None, peers));
     }
     let epoch = match pending.receipt.as_ref() {
         Some(receipt) => {
+            if workspace_id.is_none()
+                && pending.workspace_label.as_deref() != Some(workspace.as_str())
+            {
+                return Ok(failed("revocation_commit_unknown", None, None, peers));
+            }
             if lockyard_cloud_client::revocations::verify_receipt(receipt, &target, &trust, &url)
                 .is_err()
             {
@@ -298,6 +318,7 @@ fn try_execute(
     let client = tests::with_test_transport(client);
     let session = client.service_session("lockyard-revoke");
     if pending.receipt.is_none() {
+        pending.workspace_label = workspace_id.is_none().then(|| workspace.clone());
         pending.attempted = true;
         if save(&pending_path, &pending).is_err() {
             return Ok(local_failure("revocation_state_unavailable", None, peers));
@@ -413,29 +434,49 @@ fn try_execute(
         )),
     }
 }
-// Without the workspace pin, the exact journal filename cannot be derived. Inspect existing
-// records for this operation before reporting a definite preflight refusal.
+fn operation_id(url: &str, workspace_id: &str, body: &str) -> String {
+    digest(format!("{url}\n{workspace_id}\n{body}").as_bytes())
+}
+
+// When configuration or signer trust is unavailable, preserve uncertain earlier attempts.
 fn unscoped_failure(
     code: &str,
     peers: Vec<String>,
     directory: &Path,
-    origin: Option<&str>,
+    scope: Option<(&str, Option<&str>)>,
     body: &str,
 ) -> Outcome {
-    if matches!(journal_may_have_attempt(directory, origin, body), Ok(false)) {
+    if matches!(journal_may_have_attempt(directory, scope, body), Ok(false)) {
         local_failure(code, None, peers)
     } else {
         failed("revocation_commit_unknown", None, None, peers)
     }
 }
 
-fn journal_may_have_attempt(directory: &Path, origin: Option<&str>, body: &str) -> Result<bool> {
+fn journal_may_have_attempt(
+    directory: &Path,
+    scope: Option<(&str, Option<&str>)>,
+    body: &str,
+) -> Result<bool> {
     match fs::symlink_metadata(directory) {
         Ok(metadata) if metadata.is_dir() => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
         Ok(_) => return Err(Error::Invalid("unsafe revocation state".into())),
     }
+    private_directory(directory)?;
+    if let Some((url, Some(workspace_id))) = scope {
+        let id = operation_id(url, workspace_id, body);
+        let _lock = operation_lock(&directory.join(format!("{id}.lock")))?;
+        return match read_private_json::<Pending>(&directory.join(format!("{id}.json"))) {
+            Ok(pending) => Ok(!pending.matches_operation(url, workspace_id, body)
+                || pending.attempted
+                || pending.receipt.is_some()),
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        };
+    }
+    // A label alone cannot identify a legacy journal. Inspect all possible matches.
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
         let is_operation = path.extension().is_some_and(|ext| ext == "json")
@@ -447,7 +488,7 @@ fn journal_may_have_attempt(directory: &Path, origin: Option<&str>, body: &str) 
                 });
         if is_operation {
             let pending = read_private_json::<Pending>(&path)?;
-            if origin.is_none_or(|url| pending.origin == url)
+            if scope.is_none_or(|(url, _)| pending.origin == url)
                 && pending.body == body
                 && (pending.attempted || pending.receipt.is_some())
             {

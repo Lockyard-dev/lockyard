@@ -542,11 +542,13 @@ fn codex_reinstall_keeps_non_project_lockyard_settings() {
 command = "lockyard"
 args = ["mcp"]
 cwd = "/fixture/project"
-env_vars = ["LOCKYARD_MCP_TOOLS", "LOCKYARD_PERF_TRACE", "LOCKYARD_CUSTOM_OPTION", "LOCKYARD_URL", "LOCKYARD_TOKEN", "LOCKYARD_PARENT_CLAIM", "XDG_CONFIG_HOME"]
+env_vars = ["LOCKYARD_MCP_TOOLS", "LOCKYARD_PERF_TRACE", "LOCKYARD_CUSTOM_OPTION", "LOCKYARD_token_file", "xdg_runtime_dir", "LOCKYARD_URL", "LOCKYARD_TOKEN", "LOCKYARD_PARENT_CLAIM", "XDG_CONFIG_HOME"]
 [mcp_servers.lockyard.env]
 LOCKYARD_MCP_TOOLS = "full"
 LOCKYARD_PERF_TRACE = "1"
 LOCKYARD_CUSTOM_OPTION = "kept"
+LOCKYARD_token_file = "/fixture/token"
+xDg_Runtime_Dir = "/fixture/runtime"
 LOCKYARD_REQUIRE_E2EE = "1"
 LOCKYARD_WORKSPACE = "foreign"
 LOCKYARD_CREDENTIALS = "/fixture/credentials"
@@ -567,6 +569,7 @@ LOCKYARD_NODE_CONFIG = "/fixture/node.toml"
     assert_eq!(env["LOCKYARD_MCP_TOOLS"].as_str(), Some("full"));
     assert_eq!(env["LOCKYARD_PERF_TRACE"].as_str(), Some("1"));
     assert_eq!(env["LOCKYARD_CUSTOM_OPTION"].as_str(), Some("kept"));
+    assert!(!env.contains_key("LOCKYARD_token_file"));
     assert_eq!(env.len(), 3);
     let forwarded: Vec<_> = server["env_vars"]
         .as_array()

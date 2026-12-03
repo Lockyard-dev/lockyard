@@ -148,12 +148,29 @@ impl File {
         Ok(found)
     }
 
-    fn remove_unusable_binding(&mut self, fingerprint: &str, workspace: &str) {
-        if self.bindings.get(fingerprint).is_some_and(|scope| {
+    fn remove_unusable_bindings(&mut self, token: &str, workspace: &str) {
+        let fingerprint = fingerprint(token);
+        if self.bindings.get(&fingerprint).is_some_and(|scope| {
             scope.workspace == workspace && server_url::cloud_endpoint(&scope.url).is_none()
         }) {
-            self.bindings.remove(fingerprint);
+            self.bindings.remove(&fingerprint);
         }
+        self.servers.retain(|url, login| {
+            !(login.workspace_id == workspace
+                && login.token.trim() == token
+                && server_url::cloud_endpoint(url).is_none())
+        });
+        self.projects.retain(|url, logins| {
+            if logins
+                .get(workspace)
+                .is_some_and(|login| login.token.trim() == token)
+                && server_url::cloud_endpoint(url).is_none()
+            {
+                logins.remove(workspace);
+                return !logins.is_empty();
+            }
+            true
+        });
     }
 }
 
@@ -183,10 +200,9 @@ pub fn bind_in(path: &Path, url: &str, workspace: &str, token: &str) -> Result<(
     }
     let _lock = prepare_update(path)?;
     let mut file = read(path)?;
-    let fingerprint = fingerprint(token);
-    file.remove_unusable_binding(&fingerprint, workspace);
+    file.remove_unusable_bindings(token, workspace);
     file.key_scope(token, &scope)?;
-    file.bindings.insert(fingerprint, scope);
+    file.bindings.insert(fingerprint(token), scope);
     write(path, &file)
 }
 
@@ -392,7 +408,7 @@ pub fn save_in(path: &Path, entry: &Entry) -> Result<()> {
     }
     let _lock = prepare_update(path)?;
     let mut file = read(path)?;
-    file.remove_unusable_binding(&fingerprint(token), &scope.workspace);
+    file.remove_unusable_bindings(token, &scope.workspace);
     file.key_scope(token, &scope)?;
     file.remove_logins(&scope.url, Some(&scope.workspace));
     file.projects.entry(scope.url).or_default().insert(
@@ -699,6 +715,61 @@ mod tests {
                 WRONG_PROJECT_CODE
             );
         }
+    }
+
+    fn repair_fragment_url(record: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        let url = "https://example.test/prefix";
+        let old = format!("{url}#old");
+        let key = "repair-fixture";
+        let store = format!(
+            "{record}\n[projects.'{old}'.neighbour]\ntoken='other-fixture'\nworkspace_id='neighbour'\n"
+        );
+        crate::fsio::replace(&path, store.as_bytes(), 0o600).unwrap();
+        assert_eq!(
+            bind_in(&path, url, "elsewhere", key).unwrap_err().kind(),
+            WRONG_PROJECT_CODE
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), store);
+        bind_in(&path, url, "team", key).unwrap();
+        require_binding_in(&path, url, "team", key).unwrap();
+        let repaired = read(&path).unwrap();
+        assert!(!repaired.servers.contains_key(&old));
+        assert_eq!(repaired.projects[&old].len(), 1);
+        assert_eq!(repaired.projects[&old]["neighbour"].token, "other-fixture");
+        assert_eq!(
+            repaired.bindings[&fingerprint(key)],
+            Scope::new(url, "team")
+        );
+        assert_eq!(
+            bind_in(&path, "https://other.test", "team", key)
+                .unwrap_err()
+                .kind(),
+            WRONG_PROJECT_CODE
+        );
+    }
+
+    #[test]
+    fn repair_fragment_url_in_bindings() {
+        repair_fragment_url(&format!(
+            "[bindings.'{}']\nurl='https://example.test/prefix#old'\nworkspace='team'",
+            fingerprint("repair-fixture")
+        ));
+    }
+
+    #[test]
+    fn repair_fragment_url_in_servers() {
+        repair_fragment_url(
+            "[servers.'https://example.test/prefix#old']\ntoken=' repair-fixture '\nworkspace_id='team'",
+        );
+    }
+
+    #[test]
+    fn repair_fragment_url_in_projects() {
+        repair_fragment_url(
+            "[projects.'https://example.test/prefix#old'.team]\ntoken=' repair-fixture '\nworkspace_id='team'",
+        );
     }
 
     #[test]
