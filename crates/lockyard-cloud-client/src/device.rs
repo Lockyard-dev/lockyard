@@ -154,8 +154,7 @@ pub fn poll_once(
 }
 
 fn same_server(a: &str, b: &str) -> bool {
-    a.trim_end_matches('/')
-        .eq_ignore_ascii_case(b.trim_end_matches('/'))
+    lockyard_core::server_url::matches(a, b)
 }
 
 fn status_error(status: u16, body: &Value) -> ClientError {

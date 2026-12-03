@@ -953,14 +953,16 @@ pub(crate) fn project_sources(
 }
 
 pub(crate) fn binding_detail(binding: &Result<Option<String>>) -> &'static str {
-    use lockyard_core::credentials::{UNBOUND_KEY, WRONG_PROJECT};
+    use lockyard_core::credentials::{
+        UNBOUND_KEY, UNBOUND_KEY_CODE, WRONG_PROJECT, WRONG_PROJECT_CODE,
+    };
     match binding {
         Ok(Some(_)) => "The selected cloud key is bound to this server and workspace.",
         Ok(None) => {
             "No cloud key is available. Run `lockyard cloud login` or `lockyard cloud bind-key --file <key-file>`."
         }
-        Err(Error::Invalid(message)) if message == WRONG_PROJECT => WRONG_PROJECT,
-        Err(Error::Invalid(message)) if message == UNBOUND_KEY => UNBOUND_KEY,
+        Err(error) if error.kind() == WRONG_PROJECT_CODE => WRONG_PROJECT,
+        Err(error) if error.kind() == UNBOUND_KEY_CODE => UNBOUND_KEY,
         Err(_) => {
             "The selected key or binding store is unavailable. Verify the private file and login settings."
         }
@@ -1016,7 +1018,7 @@ fn cloud_checks(checks: &mut Vec<Value>, config: &Config, session: Option<&str>)
                 "No reachable private daemon. Direct CLI calls may work, but cloud hooks need lockyard agent.",
             ),
             Ok(status) => {
-                let aligned = status.url.trim_end_matches('/') == url.trim_end_matches('/')
+                let aligned = lockyard_core::server_url::matches(&status.url, url)
                     && status.workspace == workspace
                     && status.project_key_binding_v1
                     && token.as_ref().is_some_and(|token| {

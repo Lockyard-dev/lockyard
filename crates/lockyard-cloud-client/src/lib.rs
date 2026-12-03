@@ -1011,12 +1011,12 @@ impl Client {
         use lockyard_core::config::{Config, token_source_for};
         let started = Instant::now();
         let automatic_claude = token_source_for(base_url, workspace, session)
-            .map_err(|error| ClientError::Invalid(error.to_string()))?
+            .map_err(Self::credential_error)?
             == "claude";
         let client = Self::new(
             base_url,
             Config::token_for_session(base_url, workspace, session)
-                .map_err(|error| ClientError::Invalid(error.to_string()))?,
+                .map_err(Self::credential_error)?,
         )?;
         if !automatic_claude {
             return Ok(client);
@@ -1033,11 +1033,11 @@ impl Client {
         match client.call(&probe) {
             Err(ClientError::Denied(error)) if error.code == "session_name_bound" => {
                 lockyard_core::session_key::remember_fallback(base_url, workspace, session)
-                    .map_err(|error| ClientError::Invalid(error.to_string()))?;
+                    .map_err(Self::credential_error)?;
                 let agent = Self::new(
                     base_url,
                     Config::token_for_session(base_url, workspace, session)
-                        .map_err(|error| ClientError::Invalid(error.to_string()))?,
+                        .map_err(Self::credential_error)?,
                 )?;
                 probe.deadline_ms = budget.map(|budget| {
                     budget
@@ -1050,6 +1050,23 @@ impl Client {
             }
             Err(error) => Err(error),
             Ok(_) => Ok(client),
+        }
+    }
+
+    fn credential_error(error: CoreError) -> ClientError {
+        match error {
+            CoreError::Cloud {
+                code,
+                status,
+                details,
+                message,
+            } => ClientError::Protocol(Problem {
+                code,
+                status,
+                detail: message,
+                details,
+            }),
+            other => ClientError::Invalid(other.to_string()),
         }
     }
 

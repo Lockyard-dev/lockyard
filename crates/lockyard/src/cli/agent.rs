@@ -160,7 +160,7 @@ pub(super) fn run_agent(args: AgentArgs, cwd: &Path) -> Result<Output> {
                         .filter(service::agent_config_stale);
                     match AgentSocket::status(&socket, Duration::from_secs(1)).and_then(|status| {
                         if target.as_ref().is_none_or(|target| {
-                            status.url.trim_end_matches('/') == target.url.trim_end_matches('/')
+                            lockyard_core::server_url::matches(&status.url, &target.url)
                                 && status.workspace == target.workspace
                         }) {
                             Ok(status)

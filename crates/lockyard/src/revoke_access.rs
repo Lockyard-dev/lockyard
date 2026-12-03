@@ -4,7 +4,7 @@ use lockyard_cloud_client::{
     Client,
     revocations::{RevocationError, RevocationReceipt, RevocationTarget, RevocationTrust, hex},
 };
-use lockyard_core::{Error, Result, config::Config, paths::find_root};
+use lockyard_core::{Error, Result, config::Config, credentials, paths::find_root};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -149,11 +149,32 @@ pub(crate) fn execute(
     cwd: &Path,
     target: RevocationTarget,
     node_config: Option<PathBuf>,
+) -> Outcome {
+    // All propagated errors are from local preparation. Once a POST is attempted,
+    // try_execute accounts for its outcome and for subsequent propagation failures.
+    try_execute(cwd, target, node_config).unwrap_or_else(|error| {
+        let mut outcome = failed(error.kind(), Some(false), None, vec![]);
+        outcome.hint = match error.kind() {
+            credentials::WRONG_PROJECT_CODE => Some(credentials::WRONG_PROJECT.into()),
+            credentials::UNBOUND_KEY_CODE => Some(credentials::UNBOUND_KEY.into()),
+            "cloud_server_untrusted" => {
+                Some("Run `lockyard cloud trust <server-url>` for this project.".into())
+            }
+            _ => None,
+        };
+        outcome
+    })
+}
+
+fn try_execute(
+    cwd: &Path,
+    target: RevocationTarget,
+    node_config: Option<PathBuf>,
 ) -> Result<Outcome> {
     if let Err(e) = target.validate() {
         return Ok(failed(e.code(), Some(false), None, vec![]));
     }
-    let root = find_root(cwd).ok_or_else(|| Error::Invalid("not a Lockyard project".into()))?;
+    let root = find_root(cwd).ok_or(Error::NoProject)?;
     let config = Config::load(&root)?;
     let (url, workspace) = crate::open::endpoint(&config)?;
     let url = lockyard_cloud_client::revocations::canonical_origin(&url)
@@ -219,6 +240,8 @@ pub(crate) fn execute(
         };
         client = client.with_revocation_agent(agent);
     }
+    #[cfg(all(test, unix))]
+    let client = tests::with_test_transport(client);
     let session = client.service_session("lockyard-revoke");
     let body = serde_json::to_string(&json!({"target":target,"reason_code":"owner_request"}))
         .map_err(|_| Error::Invalid("invalid_revocation_request".into()))?;
@@ -505,8 +528,7 @@ struct RevokeArguments {
 }
 pub(crate) fn mcp(cwd: &Path, args: &Value) -> Value {
     let outcome = match serde_json::from_value::<RevokeArguments>(args.clone()) {
-        Ok(args) => execute(cwd, args.target, args.node_config)
-            .unwrap_or_else(|_| failed("revocation_commit_unknown", None, None, vec![])),
+        Ok(args) => execute(cwd, args.target, args.node_config),
         Err(_) => failed("invalid_revocation_request", Some(false), None, vec![]),
     };
     let failed = outcome.exit() != 0;
@@ -543,3 +565,7 @@ use std::fs::OpenOptions;
 
 #[cfg(unix)]
 use std::{fs, io::Read};
+
+#[cfg(all(test, unix))]
+#[path = "revoke_access/tests.rs"]
+mod tests;

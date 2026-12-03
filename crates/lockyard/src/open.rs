@@ -96,9 +96,14 @@ pub(crate) fn trusted_url(url: &str) -> Result<()> {
     if url_matches(&trusted, url) || trusted_file_contains(url)? {
         return Ok(());
     }
-    Err(Error::Invalid(format!(
-        "server {url} is not trusted; run `lockyard cloud trust {url}` before sending a token there"
-    )))
+    Err(Error::Cloud {
+        code: "cloud_server_untrusted".into(),
+        status: None,
+        details: serde_json::Value::Null,
+        message: format!(
+            "server {url} is not trusted; run `lockyard cloud trust {url}` before sending a token there"
+        ),
+    })
 }
 
 fn trusted_file() -> Result<PathBuf> {
@@ -162,7 +167,7 @@ pub(crate) fn trust_url(url: &str) -> Result<()> {
 }
 
 fn url_matches(trusted: &str, url: &str) -> bool {
-    !trusted.is_empty() && trusted.trim_end_matches('/') == url.trim_end_matches('/')
+    !trusted.is_empty() && lockyard_core::server_url::matches(trusted, url)
 }
 
 /// Opens the project that contains `cwd`.
@@ -194,8 +199,7 @@ pub fn open_zone_wait(cwd: &Path, agent: Option<&str>) -> Result<Opened> {
     )
     .ok();
     let daemon = status.filter(|status| {
-        status.url.trim_end_matches('/') == url.trim_end_matches('/')
-            && status.workspace == workspace
+        lockyard_core::server_url::matches(&status.url, &url) && status.workspace == workspace
     });
     let forced_direct = std::env::var_os("LOCKYARD_REQUIRE_E2EE").is_some()
         || std::env::var_os("LOCKYARD_E2EE_WORKSPACE_ID").is_some();

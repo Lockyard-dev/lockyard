@@ -2,7 +2,7 @@
 
 //! Project mode settings. Credentials are deliberately excluded from this file format.
 
-use crate::{DIR_NAME, Error, Result};
+use crate::{DIR_NAME, Error, Result, server_url};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -398,7 +398,11 @@ fn mcp_token_files(url: &str, workspace: &str) -> Vec<(std::path::PathBuf, std::
     };
     let root = crate::paths::find_root(&cwd).unwrap_or(cwd);
     if !Config::load(&root).is_ok_and(|config| {
-        config.url.as_deref() == Some(url) && config.workspace.as_deref() == Some(workspace)
+        config
+            .url
+            .as_deref()
+            .is_some_and(|target| server_url::matches(target, url))
+            && config.workspace.as_deref() == Some(workspace)
     }) {
         return Vec::new();
     }
@@ -433,7 +437,7 @@ fn mcp_token_files(url: &str, workspace: &str) -> Vec<(std::path::PathBuf, std::
             continue;
         };
         if let Some(target) = env.get("LOCKYARD_URL").and_then(serde_json::Value::as_str)
-            && target.trim_end_matches('/') != url.trim_end_matches('/')
+            && !server_url::matches(target, url)
         {
             continue;
         }

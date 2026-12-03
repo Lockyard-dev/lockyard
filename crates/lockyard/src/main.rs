@@ -229,7 +229,7 @@ fn no_access_probe_allows_route(
     match result {
         Ok(status) => {
             status.project_key_binding_v1
-                && status.url.trim_end_matches('/') == url.trim_end_matches('/')
+                && lockyard_core::server_url::matches(&status.url, url)
                 && status.workspace == workspace
         }
         // A busy pipe or slow handshake is inconclusive; the command keeps its normal budget.
@@ -443,7 +443,7 @@ fn run(cli: Cli, cwd: &Path) -> Result<Output> {
         Command::Ping { path } => run_ping(cwd, agent.as_ref(), path),
         Command::Revoke(command) => {
             let (target, config) = command.parts();
-            let result = revoke_access::execute(cwd, target, config)?;
+            let result = revoke_access::execute(cwd, target, config);
             let exit = result.exit();
             let summary = if let Some(hint) = result.hint.as_deref() {
                 format!(

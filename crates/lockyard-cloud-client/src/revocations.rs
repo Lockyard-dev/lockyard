@@ -327,17 +327,7 @@ pub fn verify_receipt(
 /// Canonicalize the configured server scope before selecting any persistent trust or operation.
 /// URL normalization preserves paths while removing equivalent host case, default ports and slashes.
 pub fn canonical_origin(raw: &str) -> Result<String, RevocationError> {
-    let mut url = url::Url::parse(raw).map_err(|_| error("revocation_signer_untrusted"))?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.host_str().is_none()
-        || !crate::allowed_url(url.as_str())
-    {
-        return Err(error("revocation_signer_untrusted"));
-    }
-    let path = url.path().trim_end_matches('/').to_owned();
-    url.set_path(&path);
-    Ok(url.to_string().trim_end_matches('/').to_owned())
+    lockyard_core::server_url::canonical(raw)
+        .filter(|url| crate::allowed_url(url))
+        .ok_or_else(|| error("revocation_signer_untrusted"))
 }

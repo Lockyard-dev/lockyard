@@ -151,9 +151,7 @@ impl Envelope {
         let request_url = self.url.as_deref().filter(|url| !url.is_empty()).ok_or_else(|| {
             ClientError::Invalid("Upgrade the Lockyard client: agent requests require a server URL and workspace".into())
         })?;
-        if self.workspace != workspace
-            || request_url.trim_end_matches('/') != url.trim_end_matches('/')
-        {
+        if self.workspace != workspace || !lockyard_core::server_url::matches(request_url, url) {
             return Err(ClientError::Invalid(
                 "agent serves a different server or workspace".into(),
             ));
@@ -456,6 +454,36 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Reply>(&line).unwrap().error,
             Some(error)
+        );
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn ipc_target_accepts_equivalent_url_but_keeps_path_and_workspace() {
+        let envelope = Envelope {
+            url: Some("https://EXAMPLE.test:443/Prefix/".into()),
+            workspace: "team".into(),
+            expected_token_id: None,
+            credential_proof: None,
+            delegated: false,
+            request: Request::Ping,
+        };
+        envelope
+            .check_target("https://example.test/Prefix", "team")
+            .unwrap();
+        assert!(
+            envelope
+                .check_target("https://example.test/prefix", "team")
+                .is_err()
+        );
+        assert!(
+            envelope
+                .check_target("https://example.test/Prefix", "other")
+                .is_err()
         );
     }
 }

@@ -209,7 +209,7 @@ impl AgentSocket {
             state_root: super::state_root().ok()?,
         };
         let status = socket.ping().ok()?;
-        (status.url.trim_end_matches('/') == url.trim_end_matches('/')
+        (lockyard_core::server_url::matches(&status.url, url)
             && status.workspace == workspace
             && status.project_key_binding_v1
             && status.accepts_caller_token(credential.map(|key| key.id.as_str()))
@@ -263,8 +263,7 @@ impl AgentSocket {
         self.prepare_task_create_v1 = status.prepare_task_create_v1;
         self.task_search = Some((url.into(), status.task_search_v1));
         self.hook_mail_state_dir = status.hook_mail_state_dir;
-        (status.url.trim_end_matches('/') == url.trim_end_matches('/')
-            && status.workspace == workspace)
+        (lockyard_core::server_url::matches(&status.url, url) && status.workspace == workspace)
             .then_some(self)
     }
 

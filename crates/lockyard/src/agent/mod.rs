@@ -123,6 +123,7 @@ pub fn socket_path_for(_url: &str, _workspace: &str) -> std::path::PathBuf {
 }
 #[cfg(windows)]
 pub fn socket_path_for(url: &str, workspace: &str) -> std::path::PathBuf {
-    lockyard_core::windows::pipe_path(&format!("{}\0{}", url.trim_end_matches('/'), workspace))
+    let url = lockyard_core::server_url::scope_key(url);
+    lockyard_core::windows::pipe_path(&format!("{url}\0{workspace}"))
         .expect("Windows pipe identity is unavailable")
 }

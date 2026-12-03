@@ -713,7 +713,7 @@ pub fn join(ticket_path: &Path, state_dir: &Path, config_path: &Path) -> Result<
             || config.private_key != state_dir.join("node-key.der")
             || sha(&private(&config.certificate, 8192)?) != ticket.metadata.certificate_sha256
             || config.relay.as_ref().is_none_or(|relay| {
-                relay.url != ticket.metadata.broker_url
+                !lockyard_core::server_url::matches(&relay.url, &ticket.metadata.broker_url)
                     || relay.token_file != state_dir.join("node-token")
             })
         {
@@ -832,8 +832,10 @@ pub fn join(ticket_path: &Path, state_dir: &Path, config_path: &Path) -> Result<
     if let Some(revocations) = &bundle.revocations {
         revocations.validate()?;
         if revocations.trust.workspace_id != ticket.metadata.workspace_id
-            || revocations.trust.server_origin.trim_end_matches('/')
-                != ticket.metadata.broker_url.trim_end_matches('/')
+            || !lockyard_core::server_url::matches(
+                &revocations.trust.server_origin,
+                &ticket.metadata.broker_url,
+            )
         {
             return Err("revocation_signer_untrusted".into());
         }

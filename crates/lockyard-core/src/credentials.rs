@@ -8,7 +8,7 @@
 
 #[cfg(windows)]
 use crate::windows::OpenOptions;
-use crate::{Error, Result};
+use crate::{Error, Result, server_url};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(unix)]
@@ -47,7 +47,7 @@ struct Scope {
 impl Scope {
     fn new(url: &str, workspace: &str) -> Self {
         Self {
-            url: key(url),
+            url: server_url::scope_key(url),
             workspace: workspace.to_owned(),
         }
     }
@@ -64,18 +64,65 @@ pub fn fingerprint(token: &str) -> String {
 pub const UNBOUND_KEY: &str = "Cloud key has no server/workspace binding. In its original cloud project run `lockyard cloud bind-key --file <key-file>` (or `--environment` for LOCKYARD_TOKEN), or run `lockyard cloud login`.";
 pub const WRONG_PROJECT: &str = "Cloud key belongs to a different server or workspace. Choose a key bound to this project, or run `lockyard cloud login`.";
 
+pub const WRONG_PROJECT_CODE: &str = "cloud_key_wrong_project";
+pub const UNBOUND_KEY_CODE: &str = "cloud_key_unbound";
+
+fn binding_error(code: &str, message: &str) -> Error {
+    Error::Cloud {
+        code: code.into(),
+        status: None,
+        details: serde_json::Value::Null,
+        message: message.into(),
+    }
+}
+
+/// Prefer the canonical spelling when both it and a legacy spelling exist.
+fn matching_server_entries<'a, T>(
+    entries: &'a BTreeMap<String, T>,
+    url: &'a str,
+) -> impl Iterator<Item = &'a T> {
+    entries.get(url).into_iter().chain(
+        entries
+            .iter()
+            .filter(move |(key, _)| key.as_str() != url && server_url::matches(key, url))
+            .map(|(_, entry)| entry),
+    )
+}
+
 impl File {
+    fn remove_logins(&mut self, url: &str, workspace: Option<&str>) -> bool {
+        let legacy_count = self.servers.len();
+        self.servers.retain(|key, entry| {
+            !(workspace.is_none_or(|workspace| entry.workspace_id == workspace)
+                && server_url::matches(key, url))
+        });
+        let mut removed = self.servers.len() != legacy_count;
+        self.projects.retain(|key, entries| {
+            if !server_url::matches(key, url) {
+                return true;
+            }
+            if let Some(workspace) = workspace {
+                removed |= entries.remove(workspace).is_some();
+                !entries.is_empty()
+            } else {
+                removed = true;
+                false
+            }
+        });
+        removed
+    }
+
     fn key_scope(&self, token: &str, expected: &Scope) -> Result<bool> {
         let mut found = false;
         let mut check = |scope: &Scope| {
             if scope != expected {
-                return Err(Error::Invalid(WRONG_PROJECT.into()));
+                return Err(binding_error(WRONG_PROJECT_CODE, WRONG_PROJECT));
             }
             found = true;
             Ok(())
         };
         if let Some(scope) = self.bindings.get(&fingerprint(token)) {
-            check(scope)?;
+            check(&Scope::new(&scope.url, &scope.workspace))?;
         }
         for (url, server) in &self.servers {
             if !server.workspace_id.is_empty() && server.token.trim() == token {
@@ -113,7 +160,7 @@ pub fn require_binding_in(path: &Path, url: &str, workspace: &str, token: &str) 
     if read(path)?.key_scope(token, &Scope::new(url, workspace))? {
         Ok(())
     } else {
-        Err(Error::Invalid(UNBOUND_KEY.into()))
+        Err(binding_error(UNBOUND_KEY_CODE, UNBOUND_KEY))
     }
 }
 
@@ -134,28 +181,26 @@ pub fn project_token(url: &str, workspace: &str) -> Result<Option<String>> {
 fn project_token_in(path: &Path, url: &str, workspace: &str) -> Result<Option<String>> {
     let file = read(path)?;
     let scope = Scope::new(url, workspace);
-    let legacy = file.servers.get(&scope.url);
-    let saved = file.projects.get(&scope.url);
-    let entry = saved
-        .and_then(|workspaces| workspaces.get(workspace))
-        .or_else(|| legacy.filter(|entry| entry.workspace_id == workspace));
+    let legacy = || matching_server_entries(&file.servers, &scope.url);
+    let saved = || matching_server_entries(&file.projects, &scope.url);
+    let entry = saved()
+        .find_map(|workspaces| workspaces.get(workspace))
+        .or_else(|| legacy().find(|entry| entry.workspace_id == workspace));
     if let Some(entry) = entry {
         let token = entry.token.trim();
         if token.is_empty() || !file.key_scope(token, &scope)? {
-            return Err(Error::Invalid(UNBOUND_KEY.into()));
+            return Err(binding_error(UNBOUND_KEY_CODE, UNBOUND_KEY));
         }
         return Ok(Some(token.to_owned()));
     }
-    if let Some(entry) = legacy
-        && entry.workspace_id.is_empty()
-    {
+    if legacy().any(|entry| entry.workspace_id.is_empty()) {
         return Err(Error::Invalid(
             "Saved login has no workspace ID. Run `lockyard cloud login` in the original cloud project."
                 .into(),
         ));
     }
-    if legacy.is_some() || saved.is_some_and(|workspaces| !workspaces.is_empty()) {
-        return Err(Error::Invalid(WRONG_PROJECT.into()));
+    if legacy().next().is_some() || saved().any(|workspaces| !workspaces.is_empty()) {
+        return Err(binding_error(WRONG_PROJECT_CODE, WRONG_PROJECT));
     }
     Ok(None)
 }
@@ -169,10 +214,6 @@ struct Server {
     workspace_name: String,
     #[serde(default)]
     role: String,
-}
-
-fn key(url: &str) -> String {
-    url.trim_end_matches('/').to_string()
 }
 
 /// The credentials file for this user, overridable so a test never touches a real one.
@@ -304,18 +345,17 @@ fn write(path: &Path, file: &File) -> Result<()> {
 /// The entry for one server, if there is one.
 pub fn find_in(path: &Path, url: &str) -> Result<Option<Entry>> {
     let file = read(path)?;
-    let url = key(url);
-    let entry = file
-        .projects
-        .get(&url)
-        .and_then(|entries| {
-            (entries.len() == 1)
-                .then(|| entries.values().next())
-                .flatten()
-        })
-        .or_else(|| file.servers.get(&url));
+    let url = server_url::scope_key(url);
+    let project = {
+        let mut projects = matching_server_entries(&file.projects, &url).flat_map(BTreeMap::iter);
+        projects
+            .next()
+            .filter(|(workspace, _)| projects.all(|(other, _)| other == *workspace))
+            .map(|(_, entry)| entry)
+    };
+    let entry = project.or_else(|| matching_server_entries(&file.servers, &url).next());
     Ok(entry.map(|server| Entry {
-        url,
+        url: url.clone(),
         token: server.token.clone(),
         workspace_id: server.workspace_id.clone(),
         workspace_name: server.workspace_name.clone(),
@@ -327,21 +367,16 @@ pub fn find_in(path: &Path, url: &str) -> Result<Option<Entry>> {
 pub fn save_in(path: &Path, entry: &Entry) -> Result<()> {
     let _lock = prepare_update(path)?;
     let mut file = read(path)?;
-    let url = key(&entry.url);
+    let scope = Scope::new(&entry.url, &entry.workspace_id);
+    let url = &scope.url;
     if entry.token.trim().is_empty() || url.is_empty() || entry.workspace_id.is_empty() {
         return Err(Error::Invalid(
             "a login needs a nonempty key, server and workspace".into(),
         ));
     }
-    file.key_scope(entry.token.trim(), &Scope::new(&url, &entry.workspace_id))?;
-    if file
-        .servers
-        .get(&url)
-        .is_some_and(|old| old.workspace_id == entry.workspace_id)
-    {
-        file.servers.remove(&url);
-    }
-    file.projects.entry(url).or_default().insert(
+    file.key_scope(entry.token.trim(), &scope)?;
+    file.remove_logins(url, Some(&scope.workspace));
+    file.projects.entry(scope.url).or_default().insert(
         entry.workspace_id.clone(),
         Server {
             token: entry.token.clone(),
@@ -380,28 +415,8 @@ fn lock_for_removal(path: &Path) -> Result<Option<fs::File>> {
 }
 
 fn forget(path: &Path, url: &str, workspace: Option<&str>, mut file: File) -> Result<bool> {
-    let url = key(url);
-    let removed = if let Some(workspace) = workspace {
-        let legacy = file
-            .servers
-            .get(&url)
-            .is_some_and(|entry| entry.workspace_id == workspace);
-        if legacy {
-            file.servers.remove(&url);
-        }
-        let mut removed = legacy;
-        if let Some(entries) = file.projects.get_mut(&url) {
-            removed |= entries.remove(workspace).is_some();
-            if entries.is_empty() {
-                file.projects.remove(&url);
-            }
-        }
-        removed
-    } else {
-        let legacy = file.servers.remove(&url);
-        let projects = file.projects.remove(&url);
-        legacy.is_some() || projects.is_some()
-    };
+    let url = server_url::scope_key(url);
+    let removed = file.remove_logins(&url, workspace);
     if !removed {
         return Ok(false);
     }
@@ -637,6 +652,89 @@ mod tests {
             None
         );
         assert!(bind_in(&path, "https://a.test", "w2", "fixture-key").is_err());
+    }
+
+    #[test]
+    fn bound_key_matches_canonical_cloud_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        let token = "fixture-key";
+        bind_in(&path, "https://EXAMPLE.test:443/", "team", token).unwrap();
+        require_binding_in(&path, "https://example.test", "team", token).unwrap();
+    }
+
+    #[test]
+    fn legacy_address_spellings_keep_bindings_and_saved_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        let alias = "https://EXAMPLE.test:443/Prefix/";
+        let url = "https://example.test/Prefix";
+        let mut file = File::default();
+        file.bindings.insert(
+            fingerprint("bound-fixture"),
+            Scope {
+                url: alias.into(),
+                workspace: "w1".into(),
+            },
+        );
+        let login = |token: &str, workspace: &str| Server {
+            token: token.into(),
+            workspace_id: workspace.into(),
+            workspace_name: String::new(),
+            role: String::new(),
+        };
+        file.projects
+            .entry(alias.into())
+            .or_default()
+            .insert("w1".into(), login("project-fixture", "w1"));
+        file.servers
+            .insert(alias.into(), login("legacy-fixture", "w2"));
+        write(&path, &file).unwrap();
+
+        require_binding_in(&path, url, "w1", "bound-fixture").unwrap();
+        assert_eq!(
+            project_token_in(&path, url, "w1").unwrap().as_deref(),
+            Some("project-fixture")
+        );
+        assert_eq!(
+            project_token_in(&path, url, "w2").unwrap().as_deref(),
+            Some("legacy-fixture")
+        );
+        assert_eq!(
+            find_in(&path, url).unwrap().unwrap().token,
+            "project-fixture"
+        );
+        for (other, workspace) in [
+            ("http://example.test/Prefix", "w1"),
+            ("https://other.test/Prefix", "w1"),
+            ("https://example.test:444/Prefix", "w1"),
+            ("https://example.test/prefix", "w1"),
+            ("https://example.test", "w1"),
+            (url, "W1"),
+        ] {
+            let error = require_binding_in(&path, other, workspace, "bound-fixture").unwrap_err();
+            assert_eq!(error.kind(), WRONG_PROJECT_CODE);
+        }
+
+        save_in(&path, &entry(url, "replacement-fixture")).unwrap();
+        assert_eq!(
+            project_token_in(&path, alias, "w1").unwrap().as_deref(),
+            Some("replacement-fixture")
+        );
+        assert!(matches!(
+            logout_project_in(&path, alias, "w1").unwrap(),
+            Logout::Removed
+        ));
+        assert_eq!(
+            project_token_in(&path, url, "w1").unwrap_err().kind(),
+            WRONG_PROJECT_CODE
+        );
+        assert_eq!(
+            project_token_in(&path, url, "w2").unwrap().as_deref(),
+            Some("legacy-fixture")
+        );
+        assert!(forget_in(&path, url).unwrap());
+        assert_eq!(project_token_in(&path, url, "w2").unwrap(), None);
     }
 
     #[test]
