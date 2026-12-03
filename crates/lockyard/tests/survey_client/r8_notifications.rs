@@ -591,7 +591,7 @@ fn survey1118_r10_first_hook_discovers_agent_binding_beside_claude_service() {
     );
 }
 
-fn warm_mail_cache(runtime: &Path, session: &str, id: i64, token: Option<&str>) {
+fn warm_mail_cache(runtime: &Path, url: &str, session: &str, id: i64, token: Option<&str>) {
     let end = Instant::now() + Duration::from_secs(10);
     loop {
         let mut stream = std::os::unix::net::UnixStream::connect(socket(runtime)).unwrap();
@@ -602,7 +602,7 @@ fn warm_mail_cache(runtime: &Path, session: &str, id: i64, token: Option<&str>) 
             stream,
             "{}",
             json!({
-                "workspace":"team","op":"peek_mail","session":session,
+                "workspace":"team","url":url,"op":"peek_mail","session":session,
                 "expected_token_id":token.map(lockyard_cloud_client::token_id),
                 "credential_proof":token.map(lockyard_cloud_client::ipc_credential_proof)
             })
@@ -658,7 +658,7 @@ fn survey1118_r9_hooks_deliver_confirmed_info_with_unknown_total_direct_and_serv
             }
         }
         if service {
-            warm_mail_cache(runtime.path(), session, 2, None);
+            warm_mail_cache(runtime.path(), &server.url, session, 2, None);
             let end = Instant::now() + Duration::from_secs(5);
             while server.writes_to("/bus/inbox/claim").is_empty() {
                 assert!(
@@ -730,7 +730,13 @@ fn survey1118_r9_matching_claude_service_uses_warm_cache_with_api_offline() {
         .unwrap();
     assert!(bound.status.success(), "{bound:?}");
     server.state.lock().unwrap().inbox.push(mail(131, CLAUDE));
-    warm_mail_cache(runtime.path(), CLAUDE, 131, Some("claude-test-token"));
+    warm_mail_cache(
+        runtime.path(),
+        &server.url,
+        CLAUDE,
+        131,
+        Some("claude-test-token"),
+    );
     server.state.lock().unwrap().api_offline = true;
     let before = server.seen("GET", "/api/v1/presence").len();
     let mut event = pre_edit(dir.path());

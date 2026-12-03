@@ -129,7 +129,8 @@ impl std::fmt::Debug for CredentialProof {
     }
 }
 
-/// A request and the workspace its sender believes it belongs to.
+/// A request and its intended server/workspace. The URL remains optional on the wire
+/// so a legacy Ping still works and older clients can receive an upgrade error for work.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     pub workspace: String,
@@ -143,6 +144,22 @@ pub struct Envelope {
     pub delegated: bool,
     #[serde(flatten)]
     pub request: Request,
+}
+
+impl Envelope {
+    pub(super) fn check_target(&self, url: &str, workspace: &str) -> Result<(), ClientError> {
+        let request_url = self.url.as_deref().filter(|url| !url.is_empty()).ok_or_else(|| {
+            ClientError::Invalid("Upgrade the Lockyard client: agent requests require a server URL and workspace".into())
+        })?;
+        if self.workspace != workspace
+            || request_url.trim_end_matches('/') != url.trim_end_matches('/')
+        {
+            return Err(ClientError::Invalid(
+                "agent serves a different server or workspace".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Where a check or a count came from.

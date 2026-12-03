@@ -503,9 +503,8 @@ fn run(cli: Cli, cwd: &Path) -> Result<Output> {
                     diagnostics.push(format!("Unknown ids: {}", report.unknown_ids.join(", ")));
                 }
                 for id in &report.drain_instance_mismatch {
-                    diagnostics.push(format!(
-                        "Drain {id}: original replica unresolved. Contact its trusted origin to verify the outcome, or archive with `lockyard doctor --forget-unknown {id} --confirm`."
-                    ));
+                    diagnostics
+                        .push(lockyard_cloud_client::ClientError::drain_instance_mismatch_hint(id));
                 }
                 return output(
                     &serde_json::json!({"pending_repair":report,"network":!report.network_required}),
@@ -635,10 +634,16 @@ fn run(cli: Cli, cwd: &Path) -> Result<Output> {
 fn node_output(data: Value) -> Result<Output> {
     let failed = data.get("ok") == Some(&Value::Bool(false))
         || data.pointer("/reply/ok") == Some(&Value::Bool(false));
-    let mut out = output(
-        &data,
-        serde_json::to_string_pretty(&data).unwrap_or_default(),
-    )?;
+    let mut text = serde_json::to_string_pretty(&data).unwrap_or_default();
+    if let Some(hint) = data
+        .pointer("/result/error_code")
+        .and_then(Value::as_str)
+        .and_then(lockyard_node::executor::ExecutorError::setup_hint)
+    {
+        text.push('\n');
+        text.push_str(hint);
+    }
+    let mut out = output(&data, text)?;
     if failed {
         out.exit = EXIT_FAILURE;
     }

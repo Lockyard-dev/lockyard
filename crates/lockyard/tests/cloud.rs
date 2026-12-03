@@ -3851,6 +3851,7 @@ fn cloud_status_ten_agent_callers_wait_with_bounded_http_workers() {
             .map(|index| {
                 let barrier = Arc::clone(&barrier);
                 let socket_path = socket(runtime.path());
+                let url = &server.url;
                 scope.spawn(move || {
                     let mut stream = UnixStream::connect(socket_path).unwrap();
                     stream
@@ -3860,7 +3861,7 @@ fn cloud_status_ten_agent_callers_wait_with_bounded_http_workers() {
                     writeln!(
                         stream,
                         "{}",
-                        json!({"workspace":"team", "op":"status_read",
+                        json!({"workspace":"team", "url":url, "op":"status_read",
                     "session":format!("session-{index}"), "repository":null,"deadline_ms":2600})
                     )
                     .unwrap();
@@ -5528,7 +5529,7 @@ fn offline_started_agent_catalog_put_and_get_work_after_cloud_key_create() {
     writeln!(
         stream,
         "{}",
-        json!({"workspace":"team","op":"call","call":call,
+        json!({"workspace":"team","url":server.url,"op":"call","call":call,
             "credential_proof":ipc_credential_proof("test-token")})
     )
     .unwrap();

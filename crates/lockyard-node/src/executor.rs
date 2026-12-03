@@ -33,9 +33,24 @@ pub fn admission_fingerprint<T: Serialize>(config: &T) -> Result<String> {
 /// Stable error codes deliberately omit argv, prompts, credentials and child stderr.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutorError(pub &'static str);
+
+impl ExecutorError {
+    const CLOUD_TOKEN_BINDING_REQUIRED: &'static str = "cloud_token_file_requires_matching_binding";
+
+    pub fn setup_hint(code: &str) -> Option<&'static str> {
+        (code == Self::CLOUD_TOKEN_BINDING_REQUIRED).then_some(
+            "Use a token_file bound to this server and workspace in the executor's cloud-credential-bindings.toml. Provision the key with lockyard cloud bind-key from its trusted project before retrying.",
+        )
+    }
+}
+
 impl std::fmt::Display for ExecutorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.0)?;
+        if let Some(hint) = Self::setup_hint(self.0) {
+            write!(f, ": {hint}")?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for ExecutorError {}

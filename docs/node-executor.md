@@ -103,9 +103,23 @@ fails setup with `worktree_cloud_config_conflict`. Only a newly injected config 
 blob identity are recorded in the private injection manifest. Before excluding it, a credential-free
 helper verifies its content and regular-file type. Changed/deleted injected files produce an explicit
 incomplete patch; other tracked and new `.lockyard` project files remain in the Git result.
-`LOCKYARD_AGENT` is derived from the configured node ID and job ULID. A configured private token file
-is read by the daemon and passed to the container as `LOCKYARD_TOKEN` through an environment name,
-never through a command-line value or host credential mount. Environment variables reach containers
+`LOCKYARD_AGENT` is derived from the configured node ID and job ULID. Before enabling a repository's
+`cloud.token_file`, provision its binding from a trusted project configured for the server URL and
+workspace that issued the key. Ensure the executor's `state_dir` exists, is owned by the executor
+user and has mode `0700`. As that user, run this command from the trusted project, replacing the
+example paths with the executor's `state_dir` and the private token file.
+
+```sh
+LOCKYARD_CREDENTIALS=/srv/lockyard/node-state/cloud-credential-bindings.toml \
+  lockyard cloud bind-key --file /srv/lockyard/credentials/team-token
+```
+
+All repository profiles in this executor use that store. They can share a bearer for the same pair.
+On every job setup, the daemon checks the current contents of the token file before launching the
+workload. For `cloud_token_file_requires_matching_binding`, check the repository's server and
+workspace, the token file, and its binding in the executor store. Before rotating the token file,
+bind the replacement key using the same procedure. The workload receives the verified bearer as
+`LOCKYARD_TOKEN` and a private per-job binding for the same pair. Environment variables reach containers
 only through the configured `env_passthrough` list and this scoped Cloud context. The job and model
 can read credentials needed for their work. Known forwarded credential values are redacted from logs.
 Cloud-enabled jobs also require the workspace key already imported by the node host. The executor

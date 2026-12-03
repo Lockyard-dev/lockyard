@@ -355,6 +355,13 @@ impl ClientError {
         }
     }
 
+    /// Operator guidance shared by the initial drain error and journal diagnostics.
+    pub fn drain_instance_mismatch_hint(id: &str) -> String {
+        format!(
+            "Drain {id}: outcome unknown. Ask the server operator to verify the operation on the original replica using this idempotency key. To archive the pending record, run `lockyard doctor --forget-unknown {id} --confirm` from the original project with the original credentials. Archiving records the decision without verifying the outcome."
+        )
+    }
+
     pub(crate) fn problem(&self) -> Option<Problem> {
         match self {
             Self::Protocol(problem) => Some(problem.clone()),
@@ -362,10 +369,7 @@ impl ClientError {
                 let mut details = json!({"cause_code":pending.cause_code,"cause_status":pending.cause_status,"protocol":pending.protocol.selected});
                 let detail = if pending.cause_code == "drain_instance_mismatch" {
                     details["idempotency_key"] = json!(pending.key);
-                    format!(
-                        "Drain outcome unknown. Contact the trusted origin of the original replica, or archive with `lockyard doctor --forget-unknown {} --confirm`.",
-                        pending.key
-                    )
+                    Self::drain_instance_mismatch_hint(&pending.key)
                 } else if maintenance::eligible_for_recovery(pending) {
                     details["idempotency_key"] = json!(pending.key);
                     "mutation outcome requires reconciliation".into()

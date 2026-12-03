@@ -211,13 +211,15 @@ via a safe GET where the route supports it. Each record has its own HTTP
 deadline. The journal is unlocked during HTTP, and another pass continues from
 the saved cursor.
 
-For an unresolved drain, the original replica origin must be trusted through
-`lockyard cloud trust`. If the server provides only a replica ID, configure
-`LOCKYARD_DRAIN_REPLICAS` as a JSON object mapping that ID to the trusted
-origin. Use `lockyard doctor --forget-unknown <id> --confirm` or
-`lockyard doctor --forget-unknown --all --confirm` to archive unknown records
-in the selected journal and record the decision in `quarantine.log`. The
-original key stays reserved.
+For `drain_instance_mismatch`, keep the original project and journal. Ask the
+server operator to verify the operation on the original replica using the
+idempotency key reported by the CLI. After verifying the outcome or deciding
+to stop reconciliation, run `lockyard doctor --forget-unknown <id> --confirm`
+from the original project with the original credentials. This archives that
+record in the original journal and records the decision in `quarantine.log`.
+Archiving leaves the idempotency key reserved and does not establish the outcome.
+Use `lockyard doctor --forget-unknown --all --confirm` only to archive all
+unknown records in the selected journal.
 
 Pending acknowledgement binds the original method, path, session, repository and
 body digest before randomized encryption. A mismatch leaves the recovery record

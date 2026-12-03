@@ -105,7 +105,12 @@ impl File {
 }
 
 pub fn require_binding(url: &str, workspace: &str, token: &str) -> Result<()> {
-    if read(&path()?)?.key_scope(token, &Scope::new(url, workspace))? {
+    require_binding_in(&path()?, url, workspace, token)
+}
+
+/// Verify a provisioned binding without consulting ambient credentials or changing the store.
+pub fn require_binding_in(path: &Path, url: &str, workspace: &str, token: &str) -> Result<()> {
+    if read(path)?.key_scope(token, &Scope::new(url, workspace))? {
         Ok(())
     } else {
         Err(Error::Invalid(UNBOUND_KEY.into()))

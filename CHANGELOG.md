@@ -8,6 +8,7 @@ All notable changes to Lockyard are recorded here. The format follows
 ## [0.3.21] - 2026-12-01
 
 - Bind cloud keys and project mode to the configured server and workspace (LY-0073). Refuse foreign or unbound keys before sending requests, and report configuration sources in doctor without disclosing credential values. Existing unscoped files can be registered with `lockyard cloud bind-key` from their original project. Reapplying Codex setup removes project credentials and routing parameters from its global entry.
+- Verify managed-node token files against operator-provisioned server/workspace bindings before launch. Require the full target on working agent IPC requests, while keeping diagnostic Ping available. Document how to verify and archive unresolved drains from the original journal (LY-0073).
 - Send `force: true` on `zone takeover --force` and MCP `zone_takeover` only when asked, so a lead with the claude key can take a dead holder's claim (LY-0071).
 
 ## [0.3.20] - 2026-11-26

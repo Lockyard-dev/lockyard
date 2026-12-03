@@ -418,3 +418,99 @@ fn workload_credentials_and_context_are_readonly_main_only_and_cleaned() {
 use lockyard_core::windows::OpenOptions;
 #[cfg(unix)]
 use std::fs::OpenOptions;
+
+#[test]
+fn repository_token_is_bound_before_workload_and_rotation_is_rechecked() {
+    use std::io::{BufRead, BufReader};
+    use std::net::{TcpListener, TcpStream};
+
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("executor");
+    private_dir(&state).unwrap();
+    let bindings = state.join("cloud-credential-bindings.toml");
+    let path = root.path().join("fixture-token");
+    let allowed = "synthetic-node-bearer-a";
+    let rotated = "synthetic-node-bearer-b";
+    private_open(&path, true)
+        .unwrap()
+        .write_all(allowed.as_bytes())
+        .unwrap();
+
+    let urls = ["https://original.invalid", "https://different.invalid"];
+    let stubs = urls.map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    for stub in &stubs {
+        stub.set_nonblocking(true).unwrap();
+    }
+    lockyard_core::credentials::bind_in(&bindings, urls[0], "workspace", allowed).unwrap();
+    lockyard_core::credentials::bind_in(&bindings, urls[1], "workspace", rotated).unwrap();
+
+    let prepare_and_launch = |repository: &str, target: usize, workspace: &str| {
+        let job = root.path().join(repository);
+        private_dir_new(&job).unwrap();
+        let cloud = CloudConfig {
+            url: urls[target].into(),
+            workspace: workspace.into(),
+            repository: repository.into(),
+            token_file: Some(path.clone()),
+        };
+        stage_repository_token(&state, &job, &cloud, &mut Vec::new()).map(|()| {
+            // The loopback-only workload fixture forwards the staged bearer to its selected stub.
+            let env = fs::read_to_string(job.join("runtime-secrets/.environment")).unwrap();
+            let token = env
+                .lines()
+                .find_map(|line| line.strip_prefix("LOCKYARD_TOKEN="))
+                .unwrap();
+            let mut stream = TcpStream::connect(stubs[target].local_addr().unwrap()).unwrap();
+            write!(
+                stream,
+                "GET /fixture HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .unwrap();
+        })
+    };
+    let count_authorization = |stub: &TcpListener| {
+        let mut count = 0;
+        loop {
+            match stub.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    count += BufReader::new(stream)
+                        .lines()
+                        .map(|line| line.unwrap())
+                        .take_while(|line| !line.is_empty())
+                        .filter(|line| line.starts_with("Authorization: "))
+                        .count();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return count,
+                Err(error) => panic!("fixture accept: {error}"),
+            }
+        }
+    };
+    for repository in ["first", "second"] {
+        prepare_and_launch(repository, 0, "workspace").unwrap();
+    }
+    assert_eq!(stubs.each_ref().map(count_authorization), [2, 0]);
+
+    let wrong_url = prepare_and_launch("wrong-url", 1, "workspace");
+    let wrong_workspace = prepare_and_launch("wrong-workspace", 0, "different");
+    fs::write(&path, rotated).unwrap();
+    let wrong_rotation = prepare_and_launch("wrong-rotation", 0, "workspace");
+    assert_eq!(
+        stubs.each_ref().map(count_authorization),
+        [0, 0],
+        "conflicting profiles or a rotated key reached the workload: {wrong_url:?}, {wrong_workspace:?}, {wrong_rotation:?}"
+    );
+    for refused in [wrong_url, wrong_workspace, wrong_rotation] {
+        let message = refused.unwrap_err().to_string();
+        assert!(
+            message.contains("token_file") && message.contains("cloud-credential-bindings.toml")
+        );
+        assert!(!message.contains(allowed) && !message.contains(rotated));
+    }
+    lockyard_core::fsio::replace(&bindings, b"", 0o600).unwrap();
+    lockyard_core::credentials::bind_in(&bindings, urls[0], "workspace", rotated).unwrap();
+    prepare_and_launch("allowed-rotation", 0, "workspace").unwrap();
+    assert_eq!(stubs.each_ref().map(count_authorization), [1, 0]);
+}

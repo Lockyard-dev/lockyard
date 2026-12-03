@@ -1443,7 +1443,7 @@ fn claude_service_rejects_executor(source: &str) {
     writeln!(
         stream,
         "{}",
-        json!({"workspace":"team","op":"wait_mail","session":"fingerprint-only","since":0,
+        json!({"workspace":"team","url":server.url,"op":"wait_mail","session":"fingerprint-only","since":0,
             "timeout_ms":500,"expected_token_id":json_of(&info)["status"]["token_id"]})
     )
     .unwrap();

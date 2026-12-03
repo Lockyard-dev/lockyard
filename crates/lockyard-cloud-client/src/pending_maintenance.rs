@@ -2261,6 +2261,29 @@ mod tests {
     }
 
     #[test]
+    fn drain_mismatch_guidance_preserves_the_original_journal() {
+        let server = Server::new();
+        let root = tempfile::tempdir().unwrap();
+        let client = server.client(root.path());
+        let mut row = pending(&client, "drain-guidance", true);
+        row.cause_code = "drain_instance_mismatch".into();
+        let guidance = ClientError::OutcomeUnknown(Box::new(row.clone()))
+            .problem()
+            .unwrap()
+            .detail;
+        let archive = format!("lockyard doctor --forget-unknown {} --confirm", row.key);
+        assert_eq!(
+            (
+                guidance.contains("server operator"),
+                guidance.contains("original project"),
+                guidance.contains(&archive),
+            ),
+            (true, true, true),
+            "{guidance}"
+        );
+    }
+
+    #[test]
     fn pending_drain_reconciles_only_at_the_trusted_original_replica() {
         for hint_with_url in [true, false] {
             let original = Server::new();

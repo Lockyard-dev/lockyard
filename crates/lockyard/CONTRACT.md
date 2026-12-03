@@ -12,11 +12,13 @@ in a server URL are ignored. An inherited `LOCKYARD_TOKEN_FILE`, `LOCKYARD_URL` 
 
 Before CLI, MCP, hooks or an agent use a selected bearer, the client checks that
 the key belongs to the configured pair. A mismatched key fails before HTTP or
-coordination requests to the agent. Agent requests carry both the server and
-workspace, and a new client requires a daemon that attests to checking key
-bindings. Restart an existing agent after upgrading. URL trust and the required
-workspace encryption policy still apply. A bearer cannot follow a pending drain
-request to a different origin. Reconcile with a key bound to the intended server.
+coordination requests to the agent. The daemon requires its server URL and workspace
+on every working IPC request. Unscoped Ping remains available for diagnostics.
+Older clients that omit the URL receive an upgrade error. Upgrade the client and
+restart the agent together. URL trust and the required workspace encryption policy
+still apply. On `drain_instance_mismatch`, ask the server operator to check the
+original operation using its idempotency key. Archive it from the original project
+and credentials if you decide to stop reconciliation.
 
 `lockyard cloud login` stores a login for the workspace ID returned by the
 server. A legacy login with that same ID and URL works without a migration
@@ -37,8 +39,9 @@ retains precedence and Claude sessions still select their eligible Claude key.
 Replacing a key file with a new key requires binding the new key.
 
 Global Codex installation configures the command and arguments and removes
-project-specific settings from that entry. Managed node jobs provision the
-repository bearer for the server and workspace in the private node profile.
+project-specific settings from that entry. For managed node jobs, the operator
+binds repository bearers in the executor's private `cloud-credential-bindings.toml`.
+Each job setup checks the current token file against that store before launch.
 The relay credential remains separate. Doctor reports the sources of mode,
 server, workspace and key selection without including the values, key paths or
 fingerprints. The client-specific and smoke variants check these settings

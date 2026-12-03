@@ -290,6 +290,10 @@ impl Executor {
                 .ok_or(ExecutorError("result_revision_unknown"))?,
         )?;
         check_execution_identity_paths(&self.inner.config)?;
+        let mut secrets = Vec::new();
+        if let Some(cloud) = &repo.cloud {
+            stage_repository_token(&self.inner.config.state_dir, &job_dir, cloud, &mut secrets)?;
+        }
         let worktree = job_dir.join("worktree");
         let private_git = job_dir.join("repository.git");
         private_dir_new(&job_dir.join("runtime-config"))?;
@@ -407,7 +411,7 @@ impl Executor {
                 .map_err(|_| ExecutorError("delegation_unavailable"))?;
             self.store_delegation(id, lease)?;
         }
-        let mut secrets: Vec<Vec<u8>> = key_bytes.into_iter().collect();
+        secrets.extend(key_bytes);
         secrets.extend(
             resolved_secrets
                 .iter()
@@ -419,33 +423,6 @@ impl Executor {
             .filter_map(|name| std::env::var_os(name).map(|value| (name.clone(), value)))
             .collect::<Vec<_>>();
         stage_forwarded_environment(&job_dir, forwarded, &mut secrets)?;
-        if let Some(cloud) = &repo.cloud
-            && let Some(path) = &cloud.token_file
-        {
-            let token = read_private_token(path)?;
-            let value =
-                String::from_utf8(token).map_err(|_| ExecutorError("invalid_token_file"))?;
-            let private = job_dir.join("runtime-secrets");
-            private_dir(&private)?;
-            lockyard_core::credentials::bind_in(
-                &private.join(".project-key-bindings.toml"),
-                &cloud.url,
-                &cloud.workspace,
-                &value,
-            )
-            .map_err(|_| ExecutorError("project_key_binding_failed"))?;
-            stage_forwarded_environment(
-                &job_dir,
-                vec![
-                    ("LOCKYARD_TOKEN".into(), value.into()),
-                    (
-                        "LOCKYARD_CREDENTIALS".into(),
-                        "/run/lockyard-secrets/.project-key-bindings.toml".into(),
-                    ),
-                ],
-                &mut secrets,
-            )?;
-        }
         // Compile once before launching the workload; both output threads share the automaton.
         let log_matcher = Arc::new(CredentialMatcher::new(&secrets)?);
         let mut command = container_command(

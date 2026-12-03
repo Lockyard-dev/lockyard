@@ -757,6 +757,15 @@ fn codex_profile_injects_mcp_without_user_config_mutation_and_redacts_token() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = live_fixture(dir.path());
     let code = "import sys,os,pathlib,json; print(json.dumps(sys.argv[1:])); print(os.environ['LOCKYARD_AGENT']); print(os.environ['LOCKYARD_URL']); print(os.environ['LOCKYARD_TOKEN']); print(pathlib.Path('.lockyard/config.toml').read_text())";
+    fs::create_dir(&config.state_dir).unwrap();
+    fs::set_permissions(&config.state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    lockyard_core::credentials::bind_in(
+        &config.state_dir.join("cloud-credential-bindings.toml"),
+        "https://cloud.example.invalid",
+        "team",
+        "fixture-sensitive-token",
+    )
+    .unwrap();
     let token = dir.path().join("token");
     fs::write(&token, "fixture-sensitive-token\n").unwrap();
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1479,6 +1488,15 @@ elif 'run' in args:
         .runtime_program = runtime;
     config.runners.get_mut("python").unwrap().kind = RunnerKind::Codex;
     config.runners.get_mut("python").unwrap().mcp_program = Some("/configured/lockyard".into());
+    fs::create_dir(&config.state_dir).unwrap();
+    fs::set_permissions(&config.state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    lockyard_core::credentials::bind_in(
+        &config.state_dir.join("cloud-credential-bindings.toml"),
+        "https://cloud.example.invalid",
+        "team",
+        "fixture-sensitive-token",
+    )
+    .unwrap();
     let token = dir.path().join("token");
     fs::write(&token, "fixture-sensitive-token").unwrap();
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();

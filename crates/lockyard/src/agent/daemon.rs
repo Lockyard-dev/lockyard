@@ -2065,31 +2065,23 @@ impl<T: Transport + 'static> Shared<T> {
         expected.is_none_or(|expected| expected == self.config.token_id)
     }
 
-    fn serves_target(&self, url: Option<&str>, workspace: &str) -> bool {
-        workspace == self.config.workspace
-            && url.is_none_or(|url| {
-                url.trim_end_matches('/') == self.config.url.trim_end_matches('/')
-            })
+    fn authorize(&self, envelope: &Envelope) -> Result<(), ClientError> {
+        if matches!(envelope.request, Request::Ping) {
+            return Ok(());
+        }
+        envelope.check_target(&self.config.url, &self.config.workspace)?;
+        if !self.accepts_credential(
+            envelope.expected_token_id.as_deref(),
+            envelope.credential_proof.as_ref(),
+            envelope.delegated,
+        ) {
+            return Err(ClientError::Invalid("agent credential mismatch".into()));
+        }
+        Ok(())
     }
 
-    fn handle(self: &Arc<Self>, envelope: Envelope) -> Reply {
-        if !matches!(envelope.request, Request::Ping)
-            && !self.accepts_credential(
-                envelope.expected_token_id.as_deref(),
-                envelope.credential_proof.as_ref(),
-                envelope.delegated,
-            )
-        {
-            return Reply::failed(ClientError::Invalid("agent credential mismatch".into()));
-        }
-        if !matches!(envelope.request, Request::Ping)
-            && !self.serves_target(envelope.url.as_deref(), &envelope.workspace)
-        {
-            return Reply::failed(ClientError::Invalid(
-                "agent serves a different server or workspace".into(),
-            ));
-        }
-        match envelope.request {
+    fn handle(self: &Arc<Self>, request: Request) -> Reply {
+        match request {
             Request::Ping => Reply {
                 status: Some(self.status()),
                 ..Reply::default()
@@ -2673,26 +2665,24 @@ fn answer<T: Transport + 'static>(shared: &Arc<Shared<T>>, stream: UnixStream) -
             write_reply(&mut writer, &Reply::failed(error))?;
             return Ok(());
         }
-        let reply = match serde_json::from_str::<Envelope>(&line) {
-            Ok(Envelope {
-                workspace,
-                url,
-                expected_token_id,
-                credential_proof,
-                delegated,
-                request:
-                    Request::WaitZoneFree {
-                        session,
-                        path,
-                        timeout_ms,
-                    },
-            }) if shared.serves_target(url.as_deref(), &workspace)
-                && shared.accepts_credential(
-                    expected_token_id.as_deref(),
-                    credential_proof.as_ref(),
-                    delegated,
-                ) =>
-            {
+        let envelope = match serde_json::from_str::<Envelope>(&line) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                let reply = Reply::failed(ClientError::Invalid(format!("bad request: {error}")));
+                write_reply(&mut writer, &reply)?;
+                continue;
+            }
+        };
+        if let Err(error) = shared.authorize(&envelope) {
+            write_reply(&mut writer, &Reply::failed(error))?;
+            continue;
+        }
+        let reply = match envelope.request {
+            Request::WaitZoneFree {
+                session,
+                path,
+                timeout_ms,
+            } => {
                 reader.get_ref().set_read_timeout(Some(STATUS_PEER_READ))?;
                 let reply = shared.wait_zone_free(&session, &path, timeout_ms, &mut || {
                     let mut byte = [0u8; 1];
@@ -2709,25 +2699,11 @@ fn answer<T: Transport + 'static>(shared: &Arc<Shared<T>>, stream: UnixStream) -
                 write_reply(&mut writer, &reply)?;
                 return Ok(());
             }
-            Ok(Envelope {
-                workspace,
-                url,
-                expected_token_id,
-                credential_proof,
-                delegated,
-                request:
-                    Request::WaitMail {
-                        session,
-                        since,
-                        timeout_ms,
-                    },
-            }) if shared.serves_target(url.as_deref(), &workspace)
-                && shared.accepts_credential(
-                    expected_token_id.as_deref(),
-                    credential_proof.as_ref(),
-                    delegated,
-                ) =>
-            {
+            Request::WaitMail {
+                session,
+                since,
+                timeout_ms,
+            } => {
                 reader.get_ref().set_read_timeout(Some(STATUS_PEER_READ))?;
                 let reply = shared.wait_mail(&session, since, timeout_ms, &mut || {
                     let mut byte = [0u8; 1];
@@ -2746,25 +2722,11 @@ fn answer<T: Transport + 'static>(shared: &Arc<Shared<T>>, stream: UnixStream) -
                 sent?;
                 return Ok(());
             }
-            Ok(Envelope {
-                workspace,
-                url,
-                expected_token_id,
-                credential_proof,
-                delegated,
-                request:
-                    Request::StatusRead {
-                        session,
-                        repository,
-                        deadline_ms,
-                    },
-            }) if shared.serves_target(url.as_deref(), &workspace)
-                && shared.accepts_credential(
-                    expected_token_id.as_deref(),
-                    credential_proof.as_ref(),
-                    delegated,
-                ) =>
-            {
+            Request::StatusRead {
+                session,
+                repository,
+                deadline_ms,
+            } => {
                 let Some(reply) = with_socket_peer(&mut reader, &mut pending, |peer| {
                     shared.status_read_with_peer(&session, repository.as_deref(), deadline_ms, peer)
                 })?
@@ -2773,20 +2735,7 @@ fn answer<T: Transport + 'static>(shared: &Arc<Shared<T>>, stream: UnixStream) -
                 };
                 reply
             }
-            Ok(Envelope {
-                workspace,
-                url,
-                expected_token_id,
-                credential_proof,
-                delegated,
-                request: Request::TaskSearch { session, query },
-            }) if shared.serves_target(url.as_deref(), &workspace)
-                && shared.accepts_credential(
-                    expected_token_id.as_deref(),
-                    credential_proof.as_ref(),
-                    delegated,
-                ) =>
-            {
+            Request::TaskSearch { session, query } => {
                 let Some(reply) = with_socket_peer(&mut reader, &mut pending, |peer| {
                     shared.task_search_with_peer(session, query, peer)
                 })?
@@ -2795,8 +2744,7 @@ fn answer<T: Transport + 'static>(shared: &Arc<Shared<T>>, stream: UnixStream) -
                 };
                 reply
             }
-            Ok(envelope) => shared.handle(envelope),
-            Err(error) => Reply::failed(ClientError::Invalid(format!("bad request: {error}"))),
+            request => shared.handle(request),
         };
         write_reply(&mut writer, &reply)?;
     }
@@ -3117,17 +3065,9 @@ impl<T: Transport + 'static> Daemon<T> {
         }
     }
 
-    /// Handles one request without a socket.
+    /// Handles one request from the daemon's own target without a socket.
     fn handle(&self, request: Request) -> Reply {
-        let workspace = self.shared.config.workspace.clone();
-        self.shared.handle(Envelope {
-            workspace,
-            url: None,
-            expected_token_id: None,
-            credential_proof: None,
-            delegated: false,
-            request,
-        })
+        self.shared.handle(request)
     }
 }
 
@@ -3705,7 +3645,7 @@ mod tests {
                 .unwrap();
             let envelope = Envelope {
                 workspace: "team".into(),
-                url: None,
+                url: Some(url.clone()),
                 expected_token_id: None,
                 credential_proof: None,
                 delegated: false,
@@ -3800,7 +3740,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config(dir.path(), timing());
-        cfg.url = url;
+        cfg.url = url.clone();
         let path = cfg.socket.clone();
         let daemon = Daemon::start(cfg, client).unwrap();
         let connect = || {
@@ -3810,7 +3750,7 @@ mod tests {
                 .unwrap();
             let envelope = Envelope {
                 workspace: "team".into(),
-                url: None,
+                url: Some(url.clone()),
                 expected_token_id: None,
                 credential_proof: None,
                 delegated: false,
@@ -4030,7 +3970,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn old_client_037_frames_keep_live_protocol_capabilities_on_daemon_038() {
+    fn scoped_frames_keep_live_protocol_capabilities_in_legacy_reply_shape() {
         #[derive(serde::Deserialize)]
         struct ReplyV037 {
             #[serde(default)]
@@ -4063,8 +4003,8 @@ mod tests {
                 self.inner.call(call)
             }
         }
-        // Client 0.3.7 -> daemon 0.3.8: use the old serialized envelope over the real listener,
-        // and the old reply reader. The daemon must forward exactly the live capabilities.
+        // Use a scoped envelope and the 0.3.7 reply reader. The daemon must forward exactly
+        // the live capabilities and preserve the existing reply shape.
         let dir = tempfile::tempdir().unwrap();
         let daemon = Daemon::start(
             config(dir.path(), timing()),
@@ -4083,7 +4023,7 @@ mod tests {
             serde_json::to_writer(
                 &mut stream,
                 &json!({
-                    "workspace":"team", "op":"call", "call":call,
+                    "workspace":"team", "url":"https://example.test", "op":"call", "call":call,
                 }),
             )
             .unwrap();
@@ -4738,7 +4678,7 @@ mod tests {
             "{}",
             serde_json::to_string(&Envelope {
                 workspace: "team".into(),
-                url: None,
+                url: Some("https://example.test".into()),
                 expected_token_id: None,
                 credential_proof: None,
                 delegated: false,
@@ -7335,7 +7275,7 @@ mod tests {
         let mut stream = UnixStream::connect(&rig.daemon.shared.config.socket).unwrap();
         let envelope = Envelope {
             workspace: "team".into(),
-            url: None,
+            url: Some("https://example.test".into()),
             expected_token_id: None,
             credential_proof: None,
             delegated: false,
@@ -7352,6 +7292,67 @@ mod tests {
         wait_for("closed tell heartbeat", || {
             rig.server.writes_to("/presence").len() == 1
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_work_requires_the_full_target_and_legacy_ping_still_works() {
+        let rig = start_with(timing(), |_| {});
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let shared = Arc::clone(&rig.daemon.shared);
+        let worker = thread::spawn(move || answer(&shared, server).unwrap());
+
+        let mut request = serde_json::json!({"op": "ping", "workspace": ""});
+        writeln!(client, "{request}").unwrap();
+        assert_eq!(
+            status_peer_reply(&mut client).status.unwrap().workspace,
+            "team"
+        );
+
+        let unread_before = rig.server.calls_to("/api/v1/bus/inbox");
+        request = serde_json::json!({
+            "op": "status_read", "workspace": "team", "session": "legacy", "deadline_ms": 500
+        });
+        writeln!(client, "{request}").unwrap();
+        let legacy = status_peer_reply(&mut client);
+        assert!(
+            matches!(legacy.error, Some(ClientError::Invalid(ref error)) if error.contains("Upgrade")),
+            "missing URL should produce an upgrade hint, got {:?}, transport reads: {}",
+            legacy.error,
+            rig.server.calls_to("/api/v1/bus/inbox") - unread_before,
+        );
+        assert!(legacy.status_read.is_none());
+
+        for (url, workspace) in [
+            ("https://other.test", "team"),
+            ("https://example.test", "other"),
+        ] {
+            request["url"] = json!(url);
+            request["workspace"] = json!(workspace);
+            writeln!(client, "{request}").unwrap();
+            let wrong = status_peer_reply(&mut client);
+            assert!(matches!(wrong.error, Some(ClientError::Invalid(ref error))
+                if error.contains("different server or workspace")));
+            assert!(wrong.status_read.is_none());
+        }
+        writeln!(client, r#"{{"op":"zone_snapshot","workspace":"team"}}"#).unwrap();
+        let cached = status_peer_reply(&mut client);
+        assert!(matches!(cached.error, Some(ClientError::Invalid(_))));
+        assert!(cached.claims.is_none());
+        assert_eq!(rig.server.calls_to("/api/v1/bus/inbox"), unread_before);
+
+        request["url"] = json!("https://example.test/");
+        request["workspace"] = json!("team");
+        writeln!(client, "{request}").unwrap();
+        let current = status_peer_reply(&mut client);
+        assert!(current.error.is_none(), "{:?}", current.error);
+        assert!(current.status_read.is_some());
+        assert!(rig.server.calls_to("/api/v1/bus/inbox") > unread_before);
+        drop(client);
+        worker.join().unwrap();
     }
 
     #[test]
@@ -7376,24 +7377,6 @@ mod tests {
             )
             .is_none()
         );
-        let wrong = rig.daemon.shared.handle(Envelope {
-            workspace: "other".into(),
-            url: None,
-            expected_token_id: None,
-            credential_proof: None,
-            delegated: false,
-            request: check("me", "src"),
-        });
-        assert!(matches!(wrong.error, Some(ClientError::Invalid(_))));
-        let wrong = rig.daemon.shared.handle(Envelope {
-            workspace: "team".into(),
-            url: Some("https://elsewhere.test".into()),
-            expected_token_id: None,
-            credential_proof: None,
-            delegated: false,
-            request: check("me", "src"),
-        });
-        assert!(matches!(wrong.error, Some(ClientError::Invalid(_))));
         let mut stream = UnixStream::connect(&path).unwrap();
         stream.write_all(b"not json\n").unwrap();
         let mut line = String::new();
@@ -7603,7 +7586,7 @@ mod tests {
         call.deadline_ms = Some(200);
         let env = Envelope {
             workspace: "team".into(),
-            url: None,
+            url: Some(url.clone()),
             expected_token_id: None,
             credential_proof: None,
             delegated: false,
