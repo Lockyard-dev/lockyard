@@ -8,7 +8,7 @@ use lockyard_core::{Error, Result, config::Config, credentials, paths::find_root
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs::File,
+    fs::{self, File},
     path::{Path, PathBuf},
 };
 
@@ -150,20 +150,24 @@ pub(crate) fn execute(
     target: RevocationTarget,
     node_config: Option<PathBuf>,
 ) -> Outcome {
-    // All propagated errors are from local preparation. Once a POST is attempted,
-    // try_execute accounts for its outcome and for subsequent propagation failures.
-    try_execute(cwd, target, node_config).unwrap_or_else(|error| {
-        let mut outcome = failed(error.kind(), Some(false), None, vec![]);
-        outcome.hint = match error.kind() {
-            credentials::WRONG_PROJECT_CODE => Some(credentials::WRONG_PROJECT.into()),
-            credentials::UNBOUND_KEY_CODE => Some(credentials::UNBOUND_KEY.into()),
-            "cloud_server_untrusted" => {
-                Some("Run `lockyard cloud trust <server-url>` for this project.".into())
-            }
-            _ => None,
-        };
-        outcome
-    })
+    match try_execute(cwd, target, node_config) {
+        Ok(outcome) => outcome,
+        Err(Error::NoProject) => local_failure("no_project", None, vec![]),
+        Err(_) => failed("revocation_commit_unknown", None, None, vec![]),
+    }
+}
+
+fn local_failure(code: &str, epoch: Option<u64>, peers: Vec<String>) -> Outcome {
+    let mut outcome = failed(code, Some(epoch.is_some()), epoch, peers);
+    outcome.hint = match code {
+        credentials::WRONG_PROJECT_CODE => Some(credentials::WRONG_PROJECT.into()),
+        credentials::UNBOUND_KEY_CODE => Some(credentials::UNBOUND_KEY.into()),
+        "cloud_server_untrusted" => {
+            Some("Run `lockyard cloud trust <server-url>` for this project.".into())
+        }
+        _ => outcome.hint,
+    };
+    outcome
 }
 
 fn try_execute(
@@ -175,84 +179,62 @@ fn try_execute(
         return Ok(failed(e.code(), Some(false), None, vec![]));
     }
     let root = find_root(cwd).ok_or(Error::NoProject)?;
-    let config = Config::load(&root)?;
-    let (url, workspace) = crate::open::endpoint(&config)?;
-    let url = lockyard_cloud_client::revocations::canonical_origin(&url)
-        .map_err(|e| Error::Invalid(e.to_string()))?;
-    let (node_trust, peers) = node_context(node_config.as_deref())?;
-    // An explicitly selected node must have its own provisioned pin. A legacy node configuration
-    // cannot inherit project-local trust or fail later while building its revocation HTTP agent.
-    if node_config.is_some() && node_trust.is_none() {
-        return Ok(failed(
-            "revocation_signer_untrusted",
-            Some(false),
-            None,
-            peers,
-        ));
-    }
     let directory = root.join(".lockyard/private-revocations");
-    let trust_path = directory.join(format!("trust-{}.json", digest(url.as_bytes())));
-    let trust = if let Some(trust) = node_trust {
-        trust
-    } else if trust_path.exists() {
-        match read_private_json::<RevocationTrust>(&trust_path) {
-            Ok(trust) => trust,
-            Err(_) => {
-                return Ok(failed(
-                    "revocation_signer_untrusted",
-                    Some(false),
-                    None,
-                    peers,
-                ));
-            }
+    let body = json!({"target":target,"reason_code":"owner_request"}).to_string();
+    let endpoint = Config::load(&root).and_then(|config| {
+        let (url, workspace) = crate::open::endpoint(&config)?;
+        let url = lockyard_cloud_client::revocations::canonical_origin(&url)
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        Ok((url, workspace))
+    });
+    let (url, workspace) = match endpoint {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            return Ok(unscoped_failure(
+                error.kind(),
+                vec![],
+                &directory,
+                None,
+                &body,
+            ));
         }
+    };
+    let (node_trust, peers) = match node_context(node_config.as_deref()) {
+        Ok(context) => context,
+        Err(error) => {
+            return Ok(unscoped_failure(
+                error.kind(),
+                vec![],
+                &directory,
+                Some(&url),
+                &body,
+            ));
+        }
+    };
+    // An explicitly selected node cannot inherit the project-local pin.
+    let trust = if node_config.is_some() {
+        node_trust
     } else {
-        return Ok(failed(
+        let path = directory.join(format!("trust-{}.json", digest(url.as_bytes())));
+        read_private_json::<RevocationTrust>(&path).ok()
+    };
+    let Some(trust) = trust.filter(|trust| trust.server_origin == url && trust.validate().is_ok())
+    else {
+        return Ok(unscoped_failure(
             "revocation_signer_untrusted",
-            Some(false),
-            None,
             peers,
+            &directory,
+            Some(&url),
+            &body,
         ));
     };
-    if trust.validate().is_err() || trust.server_origin != url {
-        return Ok(failed(
-            "revocation_signer_untrusted",
-            Some(false),
-            None,
-            peers,
-        ));
-    }
     private_directory(&directory)?;
-    let mut client = crate::open::direct_client(&url, &workspace)?;
-    if let Some(path) = node_config.as_deref() {
-        let node = lockyard_node::host::NodeConfig::load(path)
-            .map_err(|_| Error::Invalid("invalid node configuration".into()))?;
-        let agent = match lockyard_node::cloud::NodeCloudClient::revocation_http_agent(&node) {
-            Ok(agent) => agent,
-            Err(error) => {
-                let code = if error.to_string() == "revocation_signer_untrusted" {
-                    "revocation_signer_untrusted"
-                } else {
-                    "revocation_state_unavailable"
-                };
-                return Ok(failed(code, Some(false), None, peers));
-            }
-        };
-        client = client.with_revocation_agent(agent);
-    }
-    #[cfg(all(test, unix))]
-    let client = tests::with_test_transport(client);
-    let session = client.service_session("lockyard-revoke");
-    let body = serde_json::to_string(&json!({"target":target,"reason_code":"owner_request"}))
-        .map_err(|_| Error::Invalid("invalid_revocation_request".into()))?;
-    let identity =
-        digest(format!("{}\n{}\n{body}", trust.server_origin, trust.workspace_id).as_bytes());
+    let identity = digest(format!("{url}\n{}\n{body}", trust.workspace_id).as_bytes());
     let _lock = operation_lock(&directory.join(format!("{identity}.lock")))?;
     let pending_path = directory.join(format!("{identity}.json"));
-    let mut pending = if pending_path.exists() {
-        read_private_json::<Pending>(&pending_path)?
-    } else {
-        Pending {
+    let mut pending = match read_private_json::<Pending>(&pending_path) {
+        Ok(pending) => pending,
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Pending {
             version: 1,
             protocol: 1,
             path: "/api/v1/revocations".into(),
@@ -263,7 +245,8 @@ fn try_execute(
             created_at_ms: crate::now_ms(),
             attempted: false,
             receipt: None,
-        }
+        },
+        Err(error) => return Err(error),
     };
     if pending.version != 1
         || pending.protocol != 1
@@ -274,14 +257,51 @@ fn try_execute(
     {
         return Ok(failed("idempotency_conflict", None, None, peers));
     }
-    if pending.receipt.is_none() {
-        // A process restart cannot prove an endpoint ledger retention window. Preserve the operation
-        // for reconciliation, rather than turn an old uncertain operation into a new write.
-        if pending.attempted {
+    let epoch = match pending.receipt.as_ref() {
+        Some(receipt) => {
+            if lockyard_cloud_client::revocations::verify_receipt(receipt, &target, &trust, &url)
+                .is_err()
+            {
+                return Ok(failed("revocation_commit_unknown", None, None, peers));
+            }
+            Some(receipt.epoch)
+        }
+        // After a restart the server's idempotency retention cannot be assumed.
+        None if pending.attempted => {
             return Ok(failed("revocation_commit_unknown", None, None, peers));
         }
+        None => None,
+    };
+    let mut client = match crate::open::direct_client(&url, &workspace) {
+        Ok(client) => client,
+        Err(error) => return Ok(local_failure(error.kind(), epoch, peers)),
+    };
+    if let Some(path) = node_config.as_deref() {
+        let node = match lockyard_node::host::NodeConfig::load(path) {
+            Ok(node) => node,
+            Err(_) => return Ok(local_failure("invalid", epoch, peers)),
+        };
+        let agent = match lockyard_node::cloud::NodeCloudClient::revocation_http_agent(&node) {
+            Ok(agent) => agent,
+            Err(error) => {
+                let code = if error.to_string() == "revocation_signer_untrusted" {
+                    "revocation_signer_untrusted"
+                } else {
+                    "revocation_state_unavailable"
+                };
+                return Ok(local_failure(code, epoch, peers));
+            }
+        };
+        client = client.with_revocation_agent(agent);
+    }
+    #[cfg(all(test, unix))]
+    let client = tests::with_test_transport(client);
+    let session = client.service_session("lockyard-revoke");
+    if pending.receipt.is_none() {
         pending.attempted = true;
-        save(&pending_path, &pending)?;
+        if save(&pending_path, &pending).is_err() {
+            return Ok(local_failure("revocation_state_unavailable", None, peers));
+        }
         match post_once_with_retry(&client, &session, &target, &pending.key, &trust) {
             Ok(receipt) => {
                 let epoch = receipt.epoch;
@@ -310,15 +330,6 @@ fn try_execute(
         .receipt
         .as_ref()
         .expect("receipt after successful POST");
-    // Stored receipts remain independently verified on every resume, including signer re-provisioning.
-    if lockyard_cloud_client::revocations::verify_receipt(receipt, &target, &trust, &url).is_err() {
-        return Ok(failed(
-            "revocation_signer_untrusted",
-            Some(true),
-            Some(receipt.epoch),
-            peers,
-        ));
-    }
     let documents = match client.revocation_refresh_documents(
         &session,
         receipt.epoch.saturating_sub(1),
@@ -402,6 +413,51 @@ fn try_execute(
         )),
     }
 }
+// Without the workspace pin, the exact journal filename cannot be derived. Inspect existing
+// records for this operation before reporting a definite preflight refusal.
+fn unscoped_failure(
+    code: &str,
+    peers: Vec<String>,
+    directory: &Path,
+    origin: Option<&str>,
+    body: &str,
+) -> Outcome {
+    if matches!(journal_may_have_attempt(directory, origin, body), Ok(false)) {
+        local_failure(code, None, peers)
+    } else {
+        failed("revocation_commit_unknown", None, None, peers)
+    }
+}
+
+fn journal_may_have_attempt(directory: &Path, origin: Option<&str>, body: &str) -> Result<bool> {
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+        Ok(_) => return Err(Error::Invalid("unsafe revocation state".into())),
+    }
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        let is_operation = path.extension().is_some_and(|ext| ext == "json")
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| {
+                    stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+        if is_operation {
+            let pending = read_private_json::<Pending>(&path)?;
+            if origin.is_none_or(|url| pending.origin == url)
+                && pending.body == body
+                && (pending.attempted || pending.receipt.is_some())
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn post_once_with_retry(
     client: &Client,
     session: &str,
@@ -478,7 +534,7 @@ fn operation_lock(path: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let m = f.metadata()?;
     if !m.is_file()
@@ -498,7 +554,7 @@ fn read_private_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let f = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let m = f.metadata()?;
     if !m.is_file()
@@ -564,7 +620,7 @@ fn read_private_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 use std::fs::OpenOptions;
 
 #[cfg(unix)]
-use std::{fs, io::Read};
+use std::io::Read;
 
 #[cfg(all(test, unix))]
 #[path = "revoke_access/tests.rs"]

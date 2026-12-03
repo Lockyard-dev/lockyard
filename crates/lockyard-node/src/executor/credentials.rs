@@ -118,11 +118,13 @@ pub(super) fn stage_repository_token(
     value: String,
     secrets: &mut Vec<Vec<u8>>,
 ) -> Result<()> {
+    let url = lockyard_core::server_url::cloud_endpoint(&cloud.url)
+        .ok_or(ExecutorError("project_key_binding_failed"))?;
     let private = job_dir.join("runtime-secrets");
     private_dir(&private)?;
     lockyard_core::credentials::bind_in(
         &private.join(".project-key-bindings.toml"),
-        &cloud.url,
+        &url,
         &cloud.workspace,
         &value,
     )

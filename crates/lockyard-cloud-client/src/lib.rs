@@ -1088,12 +1088,9 @@ impl Client {
     }
 
     pub fn new(base_url: &str, token: String) -> Result<Self, ClientError> {
-        let base_url = base_url.trim_end_matches('/');
-        if !allowed_url(base_url) {
-            return Err(ClientError::Invalid(
-                "cloud URL must use HTTPS (HTTP is allowed for localhost)".into(),
-            ));
-        }
+        let base_url = lockyard_core::server_url::cloud_endpoint(base_url).ok_or_else(|| {
+            ClientError::Invalid(lockyard_core::server_url::INVALID_CLOUD_ENDPOINT.into())
+        })?;
         if token.is_empty() {
             return Err(ClientError::Invalid("a token is required".into()));
         }
@@ -1128,7 +1125,7 @@ impl Client {
             .redirects(0)
             .build();
         Ok(Self {
-            base_url: base_url.into(),
+            base_url,
             token,
             agent,
             poll_agent,
@@ -2189,28 +2186,6 @@ fn valid_workspace_identity(workspace: &str) -> bool {
         && workspace
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-fn allowed_url(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return true;
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.contains('@') {
-        return false;
-    }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed
-            .split_once(']')
-            .map(|(host, _)| host)
-            .unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
-    };
-    matches!(host, "localhost" | "127.0.0.1")
 }
 
 /// The session name the CLI and MCP fall back to when no agent is named.

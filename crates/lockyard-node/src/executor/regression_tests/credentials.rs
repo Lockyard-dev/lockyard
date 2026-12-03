@@ -433,6 +433,25 @@ fn repository_token_is_bound_before_workload_and_rotation_is_rechecked() {
         .write_all(allowed.as_bytes())
         .unwrap();
 
+    let invalid_job = root.path().join("invalid-endpoint");
+    private_dir_new(&invalid_job).unwrap();
+    let invalid_cloud = CloudConfig {
+        url: "original.invalid".into(),
+        workspace: "workspace".into(),
+        repository: "invalid-endpoint".into(),
+        token_file: Some(path.clone()),
+    };
+    assert!(
+        stage_repository_token(
+            &invalid_job,
+            &invalid_cloud,
+            allowed.into(),
+            &mut Vec::new()
+        )
+        .is_err()
+    );
+    assert!(!invalid_job.join("runtime-secrets").exists());
+
     let urls = ["https://original.invalid", "https://different.invalid"];
     lockyard_core::credentials::bind_in(&bindings, urls[0], "workspace", allowed).unwrap();
     lockyard_core::credentials::bind_in(&bindings, urls[1], "workspace", rotated).unwrap();

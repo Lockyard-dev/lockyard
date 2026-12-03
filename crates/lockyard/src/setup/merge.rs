@@ -384,11 +384,29 @@ pub fn clear_global_codex_project_settings(document: &mut toml_edit::DocumentMut
 
 fn clear_codex_project_settings(server: &mut dyn toml_edit::TableLike) -> bool {
     let project_env = |name: &str| {
-        name.starts_with("LOCKYARD_")
-            || matches!(
-                name,
-                "XDG_CONFIG_HOME" | "XDG_STATE_HOME" | "XDG_RUNTIME_DIR"
-            )
+        matches!(
+            name,
+            "LOCKYARD_URL"
+                | "LOCKYARD_WORKSPACE"
+                | "LOCKYARD_TOKEN"
+                | "LOCKYARD_TOKEN_FILE"
+                | "LOCKYARD_CLAUDE_TOKEN_FILE"
+                | CLAUDE_MCP_MARKER
+                | "LOCKYARD_CREDENTIALS"
+                | "LOCKYARD_AGENT"
+                | "LOCKYARD_AGENT_ROOT"
+                | "LOCKYARD_NODE_CONFIG"
+                | "LOCKYARD_ON_BEHALF"
+                | "LOCKYARD_PARENT_CLAIM"
+                // Required encryption is configured together with its bound workspace ID.
+                | "LOCKYARD_REQUIRE_E2EE"
+                | "LOCKYARD_E2EE_WORKSPACE_ID"
+                | "LOCKYARD_SECRETS_DIR"
+                | "LOCKYARD_WORKFLOW_INPUTS_FILE"
+                | "XDG_CONFIG_HOME"
+                | "XDG_STATE_HOME"
+                | "XDG_RUNTIME_DIR"
+        )
     };
     let mut changed = server.remove("cwd").is_some();
     if let Some(env) = server

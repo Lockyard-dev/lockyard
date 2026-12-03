@@ -528,3 +528,59 @@ LOCKYARD_TOKEN_FILE = "/fixture/project-a/key"
         }
     }
 }
+
+#[test]
+fn codex_reinstall_keeps_non_project_lockyard_settings() {
+    let (_dir, site) = site();
+    let mcp = Client::Codex.mcp(&site);
+    let path = mcp.path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        r#"
+[mcp_servers.lockyard]
+command = "lockyard"
+args = ["mcp"]
+cwd = "/fixture/project"
+env_vars = ["LOCKYARD_MCP_TOOLS", "LOCKYARD_PERF_TRACE", "LOCKYARD_CUSTOM_OPTION", "LOCKYARD_URL", "LOCKYARD_TOKEN", "LOCKYARD_PARENT_CLAIM", "XDG_CONFIG_HOME"]
+[mcp_servers.lockyard.env]
+LOCKYARD_MCP_TOOLS = "full"
+LOCKYARD_PERF_TRACE = "1"
+LOCKYARD_CUSTOM_OPTION = "kept"
+LOCKYARD_REQUIRE_E2EE = "1"
+LOCKYARD_WORKSPACE = "foreign"
+LOCKYARD_CREDENTIALS = "/fixture/credentials"
+LOCKYARD_NODE_CONFIG = "/fixture/node.toml"
+"#,
+    )
+    .unwrap();
+    install(Client::Codex, &site);
+    install(Client::Codex, &site);
+    let doc: toml::Value = read_text(path).parse().unwrap();
+    let server = &doc["mcp_servers"]["lockyard"];
+    let env = server.get("env").and_then(toml::Value::as_table);
+    assert!(
+        env.is_some(),
+        "Codex setup removed the MCP environment: {server}"
+    );
+    let env = env.unwrap();
+    assert_eq!(env["LOCKYARD_MCP_TOOLS"].as_str(), Some("full"));
+    assert_eq!(env["LOCKYARD_PERF_TRACE"].as_str(), Some("1"));
+    assert_eq!(env["LOCKYARD_CUSTOM_OPTION"].as_str(), Some("kept"));
+    assert_eq!(env.len(), 3);
+    let forwarded: Vec<_> = server["env_vars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        forwarded,
+        [
+            "LOCKYARD_MCP_TOOLS",
+            "LOCKYARD_PERF_TRACE",
+            "LOCKYARD_CUSTOM_OPTION"
+        ]
+    );
+    assert!(server.get("cwd").is_none());
+}

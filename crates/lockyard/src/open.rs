@@ -129,15 +129,12 @@ fn trusted_file_contains(url: &str) -> Result<bool> {
 }
 
 pub(crate) fn trust_url(url: &str) -> Result<()> {
-    if url.is_empty() || url.chars().any(char::is_control) {
-        return Err(Error::Invalid(
-            "a trusted server URL must be one non-empty line".into(),
-        ));
-    }
+    let url = lockyard_core::server_url::cloud_endpoint(url)
+        .ok_or_else(|| Error::Invalid(lockyard_core::server_url::INVALID_CLOUD_ENDPOINT.into()))?;
     let path = trusted_file()?;
     let parent = path.parent().expect("trusted server file has parent");
     fs::create_dir_all(parent)?;
-    if trusted_file_contains(url)? {
+    if trusted_file_contains(&url)? {
         return Ok(());
     }
     let existing = match fs::read(&path) {

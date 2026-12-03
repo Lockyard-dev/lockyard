@@ -45,6 +45,15 @@ struct Scope {
 }
 
 impl Scope {
+    fn for_binding(url: &str, workspace: &str) -> Result<Self> {
+        let url = server_url::cloud_endpoint(url)
+            .ok_or_else(|| Error::Invalid(server_url::INVALID_CLOUD_ENDPOINT.into()))?;
+        Ok(Self {
+            url,
+            workspace: workspace.to_owned(),
+        })
+    }
+
     fn new(url: &str, workspace: &str) -> Self {
         Self {
             url: server_url::scope_key(url),
@@ -139,15 +148,12 @@ impl File {
         Ok(found)
     }
 
-    fn register(&mut self, token: &str, scope: Scope) -> Result<()> {
-        if token.is_empty() || scope.url.is_empty() || scope.workspace.is_empty() {
-            return Err(Error::Invalid(
-                "a key binding needs a nonempty key, server and workspace".into(),
-            ));
+    fn remove_unusable_binding(&mut self, fingerprint: &str, workspace: &str) {
+        if self.bindings.get(fingerprint).is_some_and(|scope| {
+            scope.workspace == workspace && server_url::cloud_endpoint(&scope.url).is_none()
+        }) {
+            self.bindings.remove(fingerprint);
         }
-        self.key_scope(token, &scope)?;
-        self.bindings.insert(fingerprint(token), scope);
-        Ok(())
     }
 }
 
@@ -157,18 +163,30 @@ pub fn require_binding(url: &str, workspace: &str, token: &str) -> Result<()> {
 
 /// Verify a provisioned binding without consulting ambient credentials or changing the store.
 pub fn require_binding_in(path: &Path, url: &str, workspace: &str, token: &str) -> Result<()> {
-    if read(path)?.key_scope(token, &Scope::new(url, workspace))? {
-        Ok(())
-    } else {
-        Err(binding_error(UNBOUND_KEY_CODE, UNBOUND_KEY))
+    let scope = Scope::new(url, workspace);
+    if !read(path)?.key_scope(token, &scope)? {
+        return Err(binding_error(UNBOUND_KEY_CODE, UNBOUND_KEY));
     }
+    server_url::cloud_endpoint(url)
+        .map(|_| ())
+        .ok_or_else(|| Error::Invalid(server_url::INVALID_CLOUD_ENDPOINT.into()))
 }
 
 /// A local, explicit assertion by the user or the node's private provisioning profile.
 pub fn bind_in(path: &Path, url: &str, workspace: &str, token: &str) -> Result<()> {
+    let scope = Scope::for_binding(url, workspace)?;
+    let token = token.trim();
+    if token.is_empty() || workspace.is_empty() {
+        return Err(Error::Invalid(
+            "a key binding needs a nonempty key and workspace".into(),
+        ));
+    }
     let _lock = prepare_update(path)?;
     let mut file = read(path)?;
-    file.register(token.trim(), Scope::new(url, workspace))?;
+    let fingerprint = fingerprint(token);
+    file.remove_unusable_binding(&fingerprint, workspace);
+    file.key_scope(token, &scope)?;
+    file.bindings.insert(fingerprint, scope);
     write(path, &file)
 }
 
@@ -365,17 +383,18 @@ pub fn find_in(path: &Path, url: &str) -> Result<Option<Entry>> {
 
 /// Stores a login, replacing the earlier login for the same pair.
 pub fn save_in(path: &Path, entry: &Entry) -> Result<()> {
-    let _lock = prepare_update(path)?;
-    let mut file = read(path)?;
-    let scope = Scope::new(&entry.url, &entry.workspace_id);
-    let url = &scope.url;
-    if entry.token.trim().is_empty() || url.is_empty() || entry.workspace_id.is_empty() {
+    let scope = Scope::for_binding(&entry.url, &entry.workspace_id)?;
+    let token = entry.token.trim();
+    if token.is_empty() || entry.workspace_id.is_empty() {
         return Err(Error::Invalid(
             "a login needs a nonempty key, server and workspace".into(),
         ));
     }
-    file.key_scope(entry.token.trim(), &scope)?;
-    file.remove_logins(url, Some(&scope.workspace));
+    let _lock = prepare_update(path)?;
+    let mut file = read(path)?;
+    file.remove_unusable_binding(&fingerprint(token), &scope.workspace);
+    file.key_scope(token, &scope)?;
+    file.remove_logins(&scope.url, Some(&scope.workspace));
     file.projects.entry(scope.url).or_default().insert(
         entry.workspace_id.clone(),
         Server {
@@ -652,6 +671,34 @@ mod tests {
             None
         );
         assert!(bind_in(&path, "https://a.test", "w2", "fixture-key").is_err());
+    }
+
+    #[test]
+    fn repair_unusable_legacy_binding_in_its_own_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.toml");
+        let token = "legacy-binding-fixture";
+        let url = "https://example.test";
+        let mut legacy = File::default();
+        legacy
+            .bindings
+            .insert(fingerprint(token), Scope::new("example.test", "team"));
+        write(&path, &legacy).unwrap();
+        assert_eq!(
+            require_binding_in(&path, "example.test", "team", token)
+                .unwrap_err()
+                .kind(),
+            "invalid"
+        );
+        assert!(bind_in(&path, url, "other-team", token).is_err());
+        bind_in(&path, url, "team", token).unwrap();
+        require_binding_in(&path, url, "team", token).unwrap();
+        for (other, workspace) in [("https://other.test", "team"), (url, "other-team")] {
+            assert_eq!(
+                bind_in(&path, other, workspace, token).unwrap_err().kind(),
+                WRONG_PROJECT_CODE
+            );
+        }
     }
 
     #[test]

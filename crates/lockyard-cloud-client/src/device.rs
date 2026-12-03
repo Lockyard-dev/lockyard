@@ -6,7 +6,7 @@
 //! implement. Requests go through [`DevicePost`] rather than a [`ureq`] agent directly, so the
 //! whole flow — including the pacing rules, where the mistakes live — is tested without a server.
 
-use crate::{ClientError, allowed_url};
+use crate::ClientError;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -279,14 +279,11 @@ pub struct HttpDevice {
 
 impl HttpDevice {
     pub fn new(base_url: &str) -> Result<Self, ClientError> {
-        let base_url = base_url.trim_end_matches('/');
-        if !allowed_url(base_url) {
-            return Err(ClientError::Invalid(
-                "cloud URL must use HTTPS (HTTP is allowed for localhost)".into(),
-            ));
-        }
+        let base_url = lockyard_core::server_url::cloud_endpoint(base_url).ok_or_else(|| {
+            ClientError::Invalid(lockyard_core::server_url::INVALID_CLOUD_ENDPOINT.into())
+        })?;
         Ok(Self {
-            base_url: base_url.into(),
+            base_url,
             // A person is at the keyboard approving the code, so reads are allowed to be slow.
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
