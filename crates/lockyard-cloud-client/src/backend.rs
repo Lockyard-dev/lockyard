@@ -1299,6 +1299,19 @@ impl<T: Transport> Backend for CloudBackend<T> {
     fn registry_item_by_id(&self, id: &str) -> Result<Value> {
         crate::registry::item_by_id(self, id, false)
     }
+    fn registry_series(&self, id: &str) -> Result<Value> {
+        crate::registry::series(self, id)
+    }
+    fn registry_series_write(
+        &self,
+        agent: &str,
+        id: &str,
+        action: &str,
+        body: &Value,
+        key: &str,
+    ) -> Result<Value> {
+        crate::registry::series_write(self, agent, id, action, body, key)
+    }
     fn registry_blockers_by_id(&self, id: &str) -> Result<Value> {
         crate::registry::item_by_id(self, id, true)
     }

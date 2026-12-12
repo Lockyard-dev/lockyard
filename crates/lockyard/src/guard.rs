@@ -477,6 +477,62 @@ fn level_text(level: Level) -> &'static str {
     }
 }
 
+/// Shared with the Python heavy-work supervisor when the operator opts in.
+/// Serialize against its PID publication and keep the descriptor through child exec.
+#[cfg(unix)]
+fn series_lock(base: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let busy = || {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another series holds the heavy slot",
+        )
+    };
+    if !base.is_absolute() || !base.symlink_metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an absolute heavy lock directory",
+        ));
+    }
+    let guard = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(base.join(".series-heavy.lock"))?;
+    match guard.try_lock() {
+        Ok(()) => (),
+        Err(std::fs::TryLockError::WouldBlock) => return Err(busy()),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    // A legacy caller holds only the PID after publication. Leave cleanup to that caller.
+    let slot = base.join("heavy-slot");
+    match slot.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(guard),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_dir() => return Err(busy()),
+        Ok(_) => (),
+    }
+    let path = slot.join("pid");
+    if !path.symlink_metadata()?.is_file() {
+        return Err(busy());
+    }
+    let pid = fs::read_to_string(path)?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(busy)?;
+    if unsafe { libc::kill(pid, 0) } == 0
+        || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    {
+        return Err(busy());
+    }
+    Ok(guard)
+}
+
 /// Runs one heavy command. At hold it waits; at critical it refuses admission. A child is paused only
 /// through its own process group, which is created immediately before spawning it.
 #[cfg(not(windows))]
@@ -491,6 +547,12 @@ pub fn run_heavy(
             "expected a command after --",
         ));
     }
+    if std::env::var_os("FLEX_HEAVY_PARENT").is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "nested heavy command",
+        ));
+    }
     recover_paused_groups();
     let lock = match acquire_slot(&config, Duration::from_secs(max_wait))? {
         Some(slot) => slot,
@@ -503,6 +565,26 @@ pub fn run_heavy(
     let executable = &command[0];
     let mut child_cmd = Command::new(executable);
     child_cmd.args(&command[1..]);
+    #[cfg(unix)]
+    let series = std::env::var_os("FLEX_HEAVY_LOCK")
+        .map(|base| series_lock(Path::new(&base)))
+        .transpose()?;
+    #[cfg(unix)]
+    if let Some(file) = series.as_ref() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        child_cmd.env("FLEX_HEAVY_PARENT", std::process::id().to_string());
+        let fd = file.as_raw_fd();
+        // Only the supervised child inherits this descriptor.
+        unsafe {
+            child_cmd.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -1185,6 +1267,23 @@ mod format_tests {
                 .kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn series_lock_excludes_other_runners_and_live_python_pids() {
+        let root = tempfile::tempdir().unwrap();
+        let first = series_lock(root.path()).unwrap();
+        assert!(series_lock(root.path()).is_err());
+        drop(first);
+        let pid = root.path().join("heavy-slot");
+        fs::create_dir(&pid).unwrap();
+        assert!(series_lock(root.path()).is_err());
+        fs::write(pid.join("pid"), std::process::id().to_string()).unwrap();
+        assert!(series_lock(root.path()).is_err());
+        fs::remove_file(pid.join("pid")).unwrap();
+        fs::remove_dir(pid).unwrap();
+        assert!(series_lock(root.path()).is_ok());
     }
 
     #[test]

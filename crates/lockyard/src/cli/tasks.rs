@@ -135,6 +135,22 @@ pub(super) fn run_task(
                 serde_json::to_string_pretty(&data).unwrap_or_default(),
             );
         }
+        TaskCommand::Series { id } => {
+            let data = series_snapshot(store, &resolve_agent(agent)?, &id)?;
+            return output(&data, data.to_string());
+        }
+        TaskCommand::SeriesWrite {
+            id,
+            action,
+            payload,
+            key,
+        } => {
+            let body: Value = serde_json::from_str(&read_text_file(&payload)?)
+                .map_err(|_| Error::Invalid("invalid series JSON file".into()))?;
+            let data =
+                store.registry_series_write(&resolve_agent(agent)?, &id, &action, &body, &key)?;
+            return output(&data, data.to_string());
+        }
         TaskCommand::WhyBlocked { id } => {
             let data = store.registry_blockers_by_id(&id)?;
             return output(

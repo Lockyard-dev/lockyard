@@ -329,6 +329,22 @@ pub(super) enum MsgCommand {
 // Parsed once per process; boxing clap variants would only obscure the CLI shape.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum TaskCommand {
+    /// Inspect the authenticated actor's series, current proofs and missing reviewers.
+    Series {
+        #[arg(value_parser=task_key)]
+        id: String,
+    },
+    /// Send an explicit series operation. Retain the same ULID and file on retry.
+    SeriesWrite {
+        #[arg(value_parser=task_key)]
+        id: String,
+        #[arg(value_parser=["appointment","review","incident","accept"])]
+        action: String,
+        #[arg(long)]
+        payload: PathBuf,
+        #[arg(long)]
+        key: String,
+    },
     /// Cloud registry items that are actionable, with raw states and dependency links.
     Ready {
         #[arg(long)]

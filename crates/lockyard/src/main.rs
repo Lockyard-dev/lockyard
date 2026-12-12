@@ -165,6 +165,21 @@ fn env_agent_from(mut lookup: impl FnMut(&str) -> Option<String>) -> Option<Stri
         .find_map(|name| lookup(name).filter(|value| !value.is_empty()))
 }
 
+fn series_snapshot(store: &dyn Backend, agent: &str, id: &str) -> Result<Value> {
+    let mut state = store.registry_series(id)?;
+    let query = ClaimQuery {
+        session: Some(agent.to_string()),
+        path: None,
+    };
+    state["sessionClaims"]=match store.claims(&query,now_ms()){
+        Ok(claims)=>Value::Array(claims.iter().filter(|c|c.session==agent)
+            .map(|c|json!({"id":c.id,"fence":c.fence,"expiresAt":c.expires_at,"paths":c.paths,
+                "excludedPaths":c.excluded_paths,"mode":c.mode,"holderAvailable":c.holder_available})).collect()),
+        Err(_)=>Value::Null,
+    };
+    Ok(state)
+}
+
 fn resolve_agent(flag: Option<&String>) -> Result<String> {
     flag.cloned().or_else(env_agent).ok_or_else(|| {
         Error::Invalid(
@@ -381,7 +396,16 @@ fn run(cli: Cli, cwd: &Path) -> Result<Output> {
             let text = join(&agents, line, "no agents yet");
             output(&agents, text)
         }
-        Command::Status { lost } => {
+        Command::Status {
+            series: Some(id), ..
+        }
+        | Command::Context {
+            series: Some(id), ..
+        }
+        | Command::Workflow(WorkflowCommand::Series { id }) => {
+            run_task(open()?, TaskCommand::Series { id }, agent.as_ref())
+        }
+        Command::Status { lost, series: None } => {
             if let Some(out) = no_cloud_access_output(cwd, name.as_deref())? {
                 return Ok(out);
             }
@@ -568,6 +592,7 @@ fn run(cli: Cli, cwd: &Path) -> Result<Output> {
             }
         }
         Command::Context {
+            series: None,
             limit,
             max_bytes,
             cursor,

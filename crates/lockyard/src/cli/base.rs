@@ -35,6 +35,9 @@ pub(super) enum Command {
         /// Show claims lost to expiry, idle release, or takeover, with server reasons and times.
         #[arg(long)]
         lost: bool,
+        /// Focus on a cloud series task and this session's claims.
+        #[arg(long, conflicts_with="lost", value_parser=task_key)]
+        series: Option<String>,
     },
     /// Show local machine pressure. Works outside a project.
     Machine,
@@ -96,6 +99,9 @@ pub(super) enum Command {
     },
     /// Read a bounded briefing without marking mail read or renewing leases.
     Context {
+        /// Read just the series state instead of the paged briefing.
+        #[arg(long, conflicts_with_all=["limit","max_bytes","cursor"], value_parser=task_key)]
+        series: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
         #[arg(long, default_value_t = 8192)]
@@ -222,6 +228,11 @@ pub(super) enum WorkflowCommand {
     },
     /// Inspect receipts without performing writes or retrying steps.
     Inspect { id: String },
+    /// Reconcile a submitted task without retrying any write.
+    Series {
+        #[arg(value_parser=task_key)]
+        id: String,
+    },
 }
 
 #[derive(Args)]

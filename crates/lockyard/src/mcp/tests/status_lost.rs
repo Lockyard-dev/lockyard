@@ -74,6 +74,43 @@ fn compact_local_status_always_has_an_empty_lost_list() {
     assert_eq!(reply["result"]["structuredContent"]["lost"], json!([]));
 }
 
+#[test]
+fn series_cli_mcp_reads_match_and_only_show_own_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let opened = || crate::Opened {
+        root: dir.path().into(),
+        backend: Box::new(CloudBackend::new(
+            StatusCloud {
+                lost: Ok(json!([])),
+                unread_unavailable: false,
+            },
+            "worker",
+        )),
+    };
+    let cli = crate::run_task(
+        opened(),
+        crate::TaskCommand::Series { id: "D-1".into() },
+        Some(&"worker".to_string()),
+    )
+    .unwrap()
+    .json;
+    for (name, key) in [
+        ("status", "series"),
+        ("context", "series"),
+        ("workflow_series", "id"),
+        ("task_series", "id"),
+    ] {
+        let params = json!({(key):"D-1"});
+        tool_registry().validate_fields(name, &params).unwrap();
+        let mcp =
+            crate::mcp::dispatch::series_read(&opened(), "worker", name, Args(&params)).unwrap();
+        assert_eq!(cli, mcp);
+        assert_eq!(mcp["sessionClaims"].as_array().unwrap().len(), 1);
+        assert_eq!(mcp["sessionClaims"][0]["id"], 11);
+        assert_eq!(mcp["canAccept"], false);
+    }
+}
+
 struct StatusCloud {
     lost: std::result::Result<Value, ClientError>,
     unread_unavailable: bool,
@@ -84,6 +121,9 @@ impl Transport for StatusCloud {
         assert_eq!(call.method, "GET");
         assert_eq!(call.session, "worker");
         Ok(match call.path.as_str() {
+            "/api/v1/registry/items/D-1/series" => {
+                json!({"task":"D-1","version":1,"role":"ordinary","mode":"observe","required":[],"passed":[],"commits":[],"reason":"unassigned","canAccept":false})
+            }
             "/api/v1/bus/inbox" if self.unread_unavailable => {
                 return Err(ClientError::Transport("counter unavailable".into()));
             }

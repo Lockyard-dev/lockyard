@@ -436,6 +436,19 @@ pub trait Backend {
     fn registry_item_by_id(&self, _id: &str) -> Result<Value> {
         cloud("task registry")
     }
+    fn registry_series(&self, _id: &str) -> Result<Value> {
+        cloud("task series")
+    }
+    fn registry_series_write(
+        &self,
+        _agent: &str,
+        _id: &str,
+        _action: &str,
+        _body: &Value,
+        _key: &str,
+    ) -> Result<Value> {
+        cloud("task series-write")
+    }
     fn registry_blockers_by_id(&self, _id: &str) -> Result<Value> {
         cloud("task why-blocked")
     }

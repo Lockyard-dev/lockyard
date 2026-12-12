@@ -2,6 +2,31 @@
 
 use super::*;
 use clap::CommandFactory;
+#[test]
+fn series_cli_focused_modes_do_not_shadow_other_options() {
+    for args in [
+        ["status", "--series", "FE-0086"],
+        ["context", "--series", "FE-0086"],
+        ["workflow", "series", "FE-0086"],
+        ["task", "series", "FE-0086"],
+    ] {
+        assert!(
+            Cli::try_parse_from(["lockyard"].into_iter().chain(args)).is_ok(),
+            "{args:?}"
+        );
+    }
+    for args in [
+        "status --series FE-0086 --lost",
+        "context --series FE-0086 --limit 1",
+        "task series-write FE-0086 accept --payload x",
+        "task series FE-0086/accept",
+    ] {
+        assert!(
+            Cli::try_parse_from(["lockyard"].into_iter().chain(args.split_whitespace())).is_err(),
+            "{args}"
+        );
+    }
+}
 
 #[test]
 fn the_command_line_definition_is_consistent() {

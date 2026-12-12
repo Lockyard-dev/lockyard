@@ -569,6 +569,166 @@ pub(crate) fn item_by_id<T: Transport>(
     ))?)
 }
 
+fn series_ulid(key: &str) -> bool {
+    key.len() == 26
+        && key.as_bytes()[0] <= b'7'
+        && key
+            .bytes()
+            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+}
+
+fn series_digest(value: &Value, len: usize) -> bool {
+    value.as_str().is_some_and(|s| {
+        s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.bytes().any(|b| b != b'0')
+    })
+}
+
+// Reports are scoped to the authenticated actor. Never infer a role from a session label.
+fn series_view(mut v: Value, id: &str) -> Result<Value> {
+    let bad = || Error::Protocol("inconsistent series response; no authority".into());
+    let required = v["required"].as_array().ok_or_else(bad)?;
+    let passed = v["passed"].as_array().ok_or_else(bad)?;
+    let commits = v["commits"].as_array().ok_or_else(bad)?;
+    let reason = v["reason"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(bad)?;
+    let can_accept = v["canAccept"].as_bool().ok_or_else(bad)?;
+    let active = !required.is_empty();
+    if v["task"] != id
+        || !matches!(v["mode"].as_str(), Some("observe" | "enforce"))
+        || !matches!(
+            v["role"].as_str(),
+            Some("lead" | "reviewer" | "coordinator" | "executor" | "ordinary")
+        )
+        || v["version"].as_i64().unwrap_or_default() < 1
+        || commits.iter().any(|c| !series_digest(c, 40))
+        || (!v["snapshot"].is_null() && (!series_digest(&v["snapshot"], 64) || commits.is_empty()))
+        || (active
+            && (v["series"].as_str().is_none_or(str::is_empty)
+                || !matches!(
+                    v["risk"].as_str(),
+                    Some(
+                        "ordinary"
+                            | "critical"
+                            | "money"
+                            | "rng"
+                            | "math"
+                            | "rights"
+                            | "guard"
+                            | "hook"
+                            | "contract"
+                            | "migration"
+                    )
+                )
+                || !v["appointment"].as_str().is_some_and(series_ulid)
+                || v["until"]
+                    .as_str()
+                    .and_then(lockyard_core::proto::parse_rfc3339)
+                    .is_none()
+                || !(v["required"] == json!(["glm", "grok"])
+                    || (v["risk"] == "ordinary"
+                        && (v["required"] == json!(["glm", "codexhigh"])
+                            || v["required"] == json!(["grok", "codexhigh"]))))))
+        || (!active && (reason != "unassigned" || v["role"] != "ordinary"))
+        || passed
+            .iter()
+            .enumerate()
+            .any(|(i, p)| !required.contains(p) || passed[..i].contains(p))
+        || (can_accept != (reason == "ready"))
+        || (can_accept
+            && (v["mode"] != "enforce"
+                || v["role"] != "lead"
+                || passed.len() != 2
+                || v["snapshot"].is_null()))
+    {
+        return Err(bad());
+    }
+    let missing: Vec<_> = required.iter().filter(|p| !passed.contains(p)).collect();
+    let next = match reason {
+        "ready" => "lead_accept",
+        "await_reviews" => "collect_independent_reports",
+        "resubmit" | "changes_required" | "missing_evidence" | "full_sha_required"
+        | "await_submission" => "submit_verified_commit",
+        "independent_lead_required" | "unassigned" | "lead_inactive" | "expired" | "revoked" => {
+            "request_owner_appointment"
+        }
+        "policy_stop" => "stop_related_requests_notify_owner",
+        "observation_only" | "done" => "stop",
+        "lead_required" => "await_lead",
+        _ => "hold",
+    };
+    v["missing"] = json!(missing);
+    v["next"] = json!(next);
+    Ok(v)
+}
+
+pub(crate) fn series<T: Transport>(backend: &CloudBackend<T>, id: &str) -> Result<Value> {
+    let id = checked_string_id(id)?;
+    let call = Call::get(&backend.session, format!("{ITEMS}/{id}/series"));
+    match backend.call_cloud(&call) {
+        Ok(value) => series_view(value, &id),
+        Err(e) if matches!(e.status(), Some(404 | 405 | 501)) => Ok(
+            json!({"task":id,"mode":"unavailable","role":"ordinary","reason":"series_or_task_unavailable","next":"verify_server_and_task","canAccept":false}),
+        ),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn series_write<T: Transport>(
+    backend: &CloudBackend<T>,
+    agent: &str,
+    id: &str,
+    action: &str,
+    body: &Value,
+    key: &str,
+) -> Result<Value> {
+    let id = checked_string_id(id)?;
+    if !matches!(action, "appointment" | "incident" | "review" | "accept")
+        || !series_ulid(key)
+        || !body.is_object()
+        || body.to_string().len() > 65536
+        || (action != "appointment" && !series_digest(&body["snapshot"], 64))
+        || (action == "accept" && body["version"].as_i64().unwrap_or_default() < 1)
+    {
+        return Err(Error::Invalid(
+            "invalid series operation, payload or ULID".into(),
+        ));
+    }
+    // Check capability before sending any payload. The server checks authority and
+    // idempotency even if the original POST succeeded and the response was lost.
+    let state = series(backend, &id)?;
+    if state["mode"] == "unavailable" || (action == "accept" && state["mode"] != "enforce") {
+        return Err(Error::Unavailable(
+            "series action unavailable; no legacy fallback".into(),
+        ));
+    }
+    let mut call = Call::write(
+        agent,
+        "POST",
+        format!("{ITEMS}/{id}/series/{action}"),
+        body.clone(),
+    );
+    call.key = Some(key.to_string());
+    let receipt = backend.call_cloud(&call)?;
+    if receipt["task"] != id
+        || receipt["canAccept"] != false
+        || receipt["version"].as_i64().unwrap_or_default() < 1
+        || !matches!(
+            (action, receipt["reason"].as_str()),
+            ("appointment", Some("appointed" | "revoked"))
+                | ("review", Some("review_recorded"))
+                | ("incident", Some("incident_recorded"))
+                | ("accept", Some("done"))
+        )
+    {
+        return Err(Error::Protocol(
+            "uncertain series receipt; read state, retain original key".into(),
+        ));
+    }
+    Ok(json!({"receipt":receipt,"idempotency_key":key,"next":"read_series"}))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn link_by_id<T: Transport>(
     backend: &CloudBackend<T>,
@@ -618,6 +778,116 @@ mod tests {
 
     use lockyard_core::Backend;
     use std::sync::Mutex;
+
+    const SERIES_KEY: &str = "01J4QNTXXT9E7QBY3R2N6KX0AZ";
+    fn series_record() -> Value {
+        json!({"task":"FE-0086","series":"FE-0086","role":"lead","risk":"ordinary",
+            "version":9,"appointment":SERIES_KEY,"until":"2030-05-18T00:00:00+00:00",
+            "commits":["a".repeat(40)],"snapshot":"b".repeat(64),"mode":"enforce",
+            "required":["glm","grok"],"passed":["grok","glm"],"reason":"ready","canAccept":true})
+    }
+    #[test]
+    fn series_current_and_invalid_grants() {
+        let v = series_record();
+        assert_eq!(
+            series_view(v.clone(), "FE-0086").unwrap()["next"],
+            "lead_accept"
+        );
+        for (k, val) in [
+            ("role", json!("coordinator")),
+            ("mode", json!("observe")),
+            ("passed", json!(["glm", "glm"])),
+            ("required", json!(["glm"])),
+            ("snapshot", Value::Null),
+            ("task", json!("FE-86")),
+            ("until", json!("invalid")),
+            ("commits", json!(["deadbeef"])),
+            ("version", json!(0)),
+            ("reason", json!("revoked")),
+            ("appointment", Value::Null),
+        ] {
+            let mut bad = v.clone();
+            bad[k] = val;
+            assert!(series_view(bad, "FE-0086").is_err(), "{k}");
+        }
+    }
+    #[test]
+    fn series_fallback_is_visible_only_on_ordinary() {
+        let mut v = series_record();
+        v["passed"] = json!(["grok"]);
+        v["canAccept"] = json!(false);
+        v["reason"] = json!("await_reviews");
+        v["required"] = json!(["grok", "codexhigh"]);
+        assert_eq!(
+            series_view(v.clone(), "FE-0086").unwrap()["missing"],
+            json!(["codexhigh"])
+        );
+        v["risk"] = json!("rights");
+        assert!(series_view(v, "FE-0086").is_err());
+    }
+    #[derive(Default)]
+    struct SeriesTransport(Mutex<Vec<Call>>, bool);
+    impl Transport for SeriesTransport {
+        fn call(&self, c: &Call) -> std::result::Result<Value, ClientError> {
+            let mut calls = self.0.lock().unwrap();
+            calls.push(c.clone());
+            if self.1 {
+                return Err(ClientError::NotFound(crate::ApiError::parse(404, "", None)));
+            }
+            if c.method == "GET" {
+                return Ok(series_record());
+            }
+            if calls.len() == 2 {
+                return Err(ClientError::Transport("disconnected".into()));
+            }
+            Ok(json!({"task":"FE-0086","version":10,"reason":"done","canAccept":false}))
+        }
+    }
+    #[test]
+    fn series_legacy_server_and_invalid_actions_never_post() {
+        let b = CloudBackend::new(SeriesTransport(Mutex::default(), true), "lead");
+        let old = b.registry_series("FE-0086").unwrap();
+        assert_eq!(old["canAccept"], false);
+        assert_eq!(old["role"], "ordinary");
+        let body = json!({"snapshot":"b".repeat(64),"version":9});
+        for (action, key) in [
+            ("accept", SERIES_KEY),
+            ("accept", "bad"),
+            ("../accept", SERIES_KEY),
+        ] {
+            assert!(
+                b.registry_series_write("lead", "FE-0086", action, &body, key)
+                    .is_err()
+            );
+        }
+        let calls = b.transport.0.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.method == "GET" && c.path == "/api/v1/registry/items/FE-0086/series")
+        );
+    }
+    #[test]
+    fn series_retry_keeps_exact_operation_without_automatic_accept() {
+        let b = CloudBackend::new(SeriesTransport::default(), "lead");
+        let body = json!({"snapshot":"b".repeat(64),"version":9});
+        let submit = || b.registry_series_write("lead", "FE-0086", "accept", &body, SERIES_KEY);
+        assert!(submit().is_err());
+        assert_eq!(b.transport.0.lock().unwrap().len(), 2);
+        assert_eq!(submit().unwrap()["next"], "read_series");
+        let calls = b.transport.0.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        for i in [1, 3] {
+            assert_eq!(calls[i].method, "POST");
+            assert_eq!(calls[i].key.as_deref(), Some(SERIES_KEY));
+            assert_eq!(calls[i].body.as_ref(), Some(&body));
+            assert_eq!(
+                calls[i].path,
+                "/api/v1/registry/items/FE-0086/series/accept"
+            );
+        }
+    }
 
     #[derive(Default)]
     struct Recording(Mutex<Vec<Call>>);

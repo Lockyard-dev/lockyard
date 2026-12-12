@@ -116,6 +116,28 @@ fn status(
     Ok(answer)
 }
 
+pub(super) fn series_read(
+    opened: &Opened,
+    agent: &str,
+    name: &str,
+    args: Args<'_>,
+) -> Result<Value> {
+    if ["limit", "max_bytes", "cursor"]
+        .iter()
+        .any(|k| args.get(k).is_some())
+    {
+        return Err(Error::Invalid(
+            "series is a focused view without pagination".into(),
+        ));
+    }
+    let key = if matches!(name, "status" | "context") {
+        "series"
+    } else {
+        "id"
+    };
+    crate::series_snapshot(opened.backend.as_ref(), agent, &args.task_key(key)?)
+}
+
 pub(super) fn run_tool(
     name: &str,
     args: Args<'_>,
@@ -333,6 +355,17 @@ pub(super) fn run_tool(
             args.get("plan")
                 .ok_or_else(|| Error::Invalid("plan is required".into()))?,
             lockyard_compat::Source::Mcp,
+        ),
+        "status" | "context" if args.get("series").is_some() => {
+            series_read(&opened, me()?, name, args)
+        }
+        "task_series" | "workflow_series" => series_read(&opened, me()?, name, args),
+        "task_series_write" => opened.backend.registry_series_write(
+            me()?,
+            &args.task_key("id")?,
+            args.text("action")?,
+            &args.required_object("payload")?,
+            args.text("key")?,
         ),
         "workflow_inspect" => crate::workflow::inspect(&opened.root, args.text("operation_id")?),
         "context" => crate::context::snapshot(
