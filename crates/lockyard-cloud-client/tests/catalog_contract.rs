@@ -4,6 +4,23 @@ const MANIFEST: &str = include_str!("../content-fields.json");
 const OPENAPI: &str = include_str!("fixtures/openapi.json");
 
 #[test]
+fn registry_commit_warnings_keep_their_public_classification() {
+    let policy: Value = serde_json::from_str(MANIFEST).unwrap();
+    let api: Value = serde_json::from_str(OPENAPI).unwrap();
+    let warnings = &api["components"]["schemas"]["RegistryItemDto"]["properties"]["warnings"];
+    assert_eq!(warnings["items"]["type"], "string");
+    for (group, expected) in [("clear", 1), ("fields", 0)] {
+        let count = policy[group]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["schema"] == "RegistryItemDto" && row["property"] == "warnings")
+            .count();
+        assert_eq!(count, expected, "{group}");
+    }
+}
+
+#[test]
 fn series_control_plane_has_explicit_classification_and_typed_routes() {
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     let api: Value = serde_json::from_str(OPENAPI).unwrap();
