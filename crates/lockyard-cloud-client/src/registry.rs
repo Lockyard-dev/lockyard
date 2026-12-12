@@ -569,7 +569,7 @@ pub(crate) fn item_by_id<T: Transport>(
     ))?)
 }
 
-fn series_ulid(key: &str) -> bool {
+pub(crate) fn series_ulid(key: &str) -> bool {
     key.len() == 26
         && key.as_bytes()[0] <= b'7'
         && key
@@ -577,7 +577,7 @@ fn series_ulid(key: &str) -> bool {
             .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
 }
 
-fn series_digest(value: &Value, len: usize) -> bool {
+pub(crate) fn series_digest(value: &Value, len: usize) -> bool {
     value.as_str().is_some_and(|s| {
         s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.bytes().any(|b| b != b'0')
     })
@@ -604,6 +604,11 @@ fn series_view(mut v: Value, id: &str) -> Result<Value> {
         || v["version"].as_i64().unwrap_or_default() < 1
         || commits.iter().any(|c| !series_digest(c, 40))
         || (!v["snapshot"].is_null() && (!series_digest(&v["snapshot"], 64) || commits.is_empty()))
+        || (!v["rejectedSnapshot"].is_null()
+            && (reason != "resubmit"
+                || !series_digest(&v["rejectedSnapshot"], 64)
+                || v["rejectedSnapshot"] == v["snapshot"]
+                || v["snapshot"].is_null()))
         || (active
             && (v["series"].as_str().is_none_or(str::is_empty)
                 || !matches!(

@@ -111,6 +111,11 @@
       "name": "reason"
     },
     {
+      "schema": "RegistryReassignRequest",
+      "property": "reason",
+      "name": "reason"
+    },
+    {
       "schema": "RegistryOwnerCloseRequest",
       "property": "owner_word",
       "name": "owner_word"
@@ -219,9 +224,43 @@
       "schema": "CoordinationZoneCatalog",
       "property": "content",
       "name": "zone_catalog_content"
+    },
+    {
+      "schema": "RegistryTaskSearchHit",
+      "property": "title",
+      "name": "title"
+    },
+    {
+      "schema": "RegistryTaskSearchHit",
+      "property": "snippet",
+      "name": "snippet"
     }
   ],
   "clear": [
+    {
+      "schema": "CoordinationClaim",
+      "property": "exclusion_message"
+    },
+    {
+      "schema": "CoordinationClaimReceipt",
+      "property": "exclusion_message"
+    },
+    {
+      "schema": "CoordinationRequest",
+      "property": "closed_at"
+    },
+    {
+      "schema": "CoordinationRequest",
+      "property": "closed_by"
+    },
+    {
+      "schema": "CoordinationRequest",
+      "property": "closed_reason"
+    },
+    {
+      "schema": "CoordinationAnswerWrite",
+      "property": "close"
+    },
     {
       "schema": "CoordinationMessageWrite",
       "property": "to"
@@ -269,6 +308,22 @@
     {
       "schema": "RegistryTransitionRequest",
       "property": "expected_version"
+    },
+    {
+      "schema": "RegistryReassignRequest",
+      "property": "expected_version"
+    },
+    {
+      "schema": "RegistryReassignRequest",
+      "property": "to"
+    },
+    {
+      "schema": "RegistryReassignRequest",
+      "property": "release"
+    },
+    {
+      "schema": "RegistryReassignRequest",
+      "property": "force"
     },
     {
       "schema": "CoordinationClaimReleaseResult",
@@ -329,10 +384,6 @@
     {
       "schema": "RegistryAssignmentDto",
       "property": "lease_active"
-    },
-    {
-      "schema": "RegistryItemDto",
-      "property": "warnings"
     },
     {
       "schema": "RegistryOwnerCloseRequest",
@@ -459,6 +510,14 @@
       "property": "repository"
     },
     {
+      "schema": "CoordinationClaim",
+      "property": "idle_release_at"
+    },
+    {
+      "schema": "CoordinationClaimReceipt",
+      "property": "idle_release_at"
+    },
+    {
       "schema": "CoordinationQueueEntry",
       "property": "repository"
     },
@@ -541,6 +600,186 @@
     {
       "schema": "CoordinationZoneCatalogWrite",
       "property": "expected_revision"
+    },
+    {
+      "schema": "CreateRegistryItemRequest",
+      "property": "paths"
+    },
+    {
+      "schema": "RegistryItemPathsRequest",
+      "property": "paths"
+    },
+    {
+      "schema": "RegistryItemPathsRequest",
+      "property": "expected_version"
+    },
+    {
+      "schema": "RegistryItemDto",
+      "property": "paths"
+    },
+    {
+      "schema": "RegistryAreaRequest",
+      "property": "path_roots"
+    },
+    {
+      "schema": "RegistryAreaDto",
+      "property": "path_roots"
+    },
+    {
+      "schema": "SeriesAccept",
+      "property": "snapshot"
+    },
+    {
+      "schema": "SeriesAccept",
+      "property": "version"
+    },
+    {
+      "schema": "SeriesGrant",
+      "property": "previous"
+    },
+    {
+      "schema": "SeriesGrant",
+      "property": "members"
+    },
+    {
+      "schema": "SeriesGrant",
+      "property": "lead"
+    },
+    {
+      "schema": "SeriesGrant",
+      "property": "coordinator"
+    },
+    {
+      "schema": "SeriesGrant",
+      "property": "until"
+    },
+    {
+      "schema": "SeriesGrant",
+      "property": "decision"
+    },
+    {
+      "schema": "SeriesGrant",
+      "property": "revoked"
+    },
+    {
+      "schema": "SeriesIncident",
+      "property": "snapshot"
+    },
+    {
+      "schema": "SeriesIncident",
+      "property": "provider"
+    },
+    {
+      "schema": "SeriesIncident",
+      "property": "kind"
+    },
+    {
+      "schema": "SeriesIncident",
+      "property": "evidence"
+    },
+    {
+      "schema": "SeriesMember",
+      "property": "task"
+    },
+    {
+      "schema": "SeriesMember",
+      "property": "risk"
+    },
+    {
+      "schema": "SeriesMember",
+      "property": "contributors"
+    },
+    {
+      "schema": "SeriesPrincipal",
+      "property": "token"
+    },
+    {
+      "schema": "SeriesPrincipal",
+      "property": "session"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "mode"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "task"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "version"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "series"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "appointment"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "role"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "until"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "risk"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "snapshot"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "commits"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "required"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "passed"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "reason"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "canAccept"
+    },
+    {
+      "schema": "SeriesState",
+      "property": "rejectedSnapshot"
+    },
+    {
+      "schema": "SeriesVerdict",
+      "property": "snapshot"
+    },
+    {
+      "schema": "SeriesVerdict",
+      "property": "report"
+    },
+    {
+      "schema": "SeriesVerdict",
+      "property": "verdict"
+    },
+    {
+      "schema": "SeriesVerdict",
+      "property": "high"
+    },
+    {
+      "schema": "SeriesVerdict",
+      "property": "criteriaMet"
+    },
+    {
+      "schema": "CoordinationNotHandled",
+      "property": "reason"
     }
   ],
   "version": 2,

@@ -47,13 +47,25 @@ fn recovery(pending: &PendingWrite) -> Recovery {
         ("POST", ["registry", "items", _, "triage"]) => Durable, // :255
         ("POST", ["registry", "items", _, "plan"]) => Durable, // :514
         ("POST", ["registry", "items", _, "review"]) => Durable, // :383
+        // RegistrySeries.cs uses RegistryService.IdempotentAsync for these four writes.
+        // Keep all other series mutations unknown until their server contract is verified.
+        (
+            "POST",
+            [
+                "registry",
+                "items",
+                _,
+                "series",
+                "appointment" | "incident" | "review" | "accept",
+            ],
+        ) => Durable,
         ("POST", ["registry", "items", _, "transition"]) => Durable, // :281
         ("POST", ["registry", "items", _, "owner-close"]) => Durable, // :481
-        ("POST", ["registry", "items", _, "claim"]) => Durable, // :727
+        ("POST", ["registry", "items", _, "claim"]) => Durable,      // :727
         ("POST", ["registry", "items", _, "heartbeat" | "release"]) => Durable, // :783-787,1104
-        ("POST", ["registry", "items", _, "evidence"]) => Durable, // :790
-        ("POST", ["registry", "items", _, "links"]) => Durable, // :810
-        ("POST", ["registry", "import"]) => Durable, // :978
+        ("POST", ["registry", "items", _, "evidence"]) => Durable,   // :790
+        ("POST", ["registry", "items", _, "links"]) => Durable,      // :810
+        ("POST", ["registry", "import"]) => Durable,                 // :978
         // Durable Idempotency-Key, pinned to original instance -> replay.
         // Lockyard.Api/OperationsEndpoints.cs:133-138, OperationsAdmission.cs:178-207.
         ("POST", ["admin", "drain"]) => Durable,
@@ -2633,6 +2645,32 @@ mod tests {
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(|(path, _, _)| path == DISCOVERY));
+    }
+
+    #[test]
+    fn only_documented_series_post_receipts_are_durable() {
+        let server = Server::new();
+        let root = tempfile::tempdir().unwrap();
+        let client = server.client(root.path());
+        let mut row = pending(&client, "series-window", false);
+        for action in [
+            "appointment",
+            "incident",
+            "review",
+            "accept",
+            "future",
+            "review/extra",
+        ] {
+            row.path = format!("/api/v1/registry/items/T-1/series/{action}");
+            row.request_path = row.path.clone();
+            row.method = "POST".into();
+            assert_eq!(
+                eligible_for_recovery(&row),
+                !matches!(action, "future" | "review/extra")
+            );
+            row.method = "DELETE".into();
+            assert!(!eligible_for_recovery(&row));
+        }
     }
 
     #[test]

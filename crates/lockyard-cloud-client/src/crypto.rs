@@ -491,11 +491,14 @@ pub(crate) fn transform_fields_policy_context(
     if !encrypt
         && method == "DELETE"
         && openapi_path_matches("/api/v1/zones/claims/{id}", normalized)
-        && value.get("paths").is_some()
-        && value.get("deleted") != Some(&Value::Bool(true))
     {
+        // The server now models the two release replies as an anyOf.
         schemas.clear();
-        schemas.push("CoordinationClaim".into());
+        if value.get("deleted") == Some(&Value::Bool(true)) {
+            schemas.push("CoordinationClaimReleaseResult".into());
+        } else if value.get("paths").is_some() {
+            schemas.push("CoordinationClaim".into());
+        }
     }
     if require_encrypted && !matched {
         return Err("required node encryption does not support this API operation".into());
@@ -2104,6 +2107,67 @@ fn decrypt_event_field_alias(
     Ok(())
 }
 
+// Series operations carry public control metadata only. A report or decision is an
+// identifier, never a text body. Reject invalid values before transport or journaling.
+fn series_metadata(schema: &str, field: &str, value: &Value) -> bool {
+    let text = value.as_str().unwrap_or_default();
+    let name = || {
+        (1..=128).contains(&text.len())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    match (schema, field) {
+        ("SeriesGrant", "decision")
+        | ("SeriesIncident", "evidence")
+        | ("SeriesVerdict", "report")
+        | ("SeriesPrincipal", "session")
+        | ("SeriesMember", "task") => name(),
+        ("SeriesPrincipal", "token") => {
+            text.len() == 36
+                && text.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                })
+        }
+        ("SeriesMember", "risk") => matches!(
+            text,
+            "ordinary"
+                | "critical"
+                | "money"
+                | "rng"
+                | "math"
+                | "rights"
+                | "guard"
+                | "hook"
+                | "contract"
+                | "migration"
+        ),
+        ("SeriesGrant", "previous") => value.is_null() || crate::registry::series_ulid(text),
+        ("SeriesGrant", "until") => value.is_string() && safe_timestamp(value),
+        ("SeriesIncident", "kind") => matches!(text, "technical" | "policy" | "recovered"),
+        ("SeriesIncident", "provider") => matches!(text, "glm" | "grok"),
+        ("SeriesVerdict", "verdict") => matches!(text, "pass" | "reject"),
+        ("SeriesVerdict", "high") => value.as_u64().is_some_and(|n| n <= i32::MAX as u64),
+        ("SeriesAccept", "version") => value
+            .as_u64()
+            .is_some_and(|n| (1..=i32::MAX as u64).contains(&n)),
+        ("SeriesVerdict", "criteriaMet") | ("SeriesGrant", "revoked") => value.is_boolean(),
+        ("SeriesIncident" | "SeriesVerdict" | "SeriesAccept", "snapshot") => {
+            crate::registry::series_digest(value, 64)
+        }
+        ("SeriesGrant", "members") | ("SeriesMember", "contributors") => value
+            .as_array()
+            .is_some_and(|a| a.len() <= 100 && a.iter().all(Value::is_object)),
+        ("SeriesGrant", "lead") => value.is_object(),
+        ("SeriesGrant", "coordinator") => value.is_null() || value.is_object(),
+        _ => false,
+    }
+}
+
 /// Fail closed when a newer endpoint or an unclassified arbitrary JSON slot could bypass
 /// the embedded content map. Ordinary coordination identifiers remain routing metadata.
 fn validate_request_shape(
@@ -2164,6 +2228,14 @@ fn validate_request_shape(
         let object = value
             .as_object()
             .ok_or("required node request must be an object")?;
+        if let Some(name) = schema_name.filter(|name| name.starts_with("Series")) {
+            if object
+                .iter()
+                .any(|(field, item)| !series_metadata(name, field, item))
+            {
+                return Err("invalid public series metadata".into());
+            }
+        }
         for (name, item) in object {
             let child = properties
                 .get(name)

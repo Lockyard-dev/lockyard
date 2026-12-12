@@ -46,6 +46,22 @@ If still uncertain, retry the exact same body, actor, action, task and ULID.
 Never generate a replacement key for the same write. Stop related requests on a
 policy refusal. No command automatically approves, publishes or changes local hooks.
 
+## Required encryption
+
+The five routes share the server's OpenAPI and content classification. The registry
+needs the public coordination fields to evaluate the appointment, the review and
+the current pair. Use public session identifiers and registry UUIDs. Supply only
+short opaque references for report, evidence and decision. Send private prose
+through existing encrypted content channels. Use UTC milliseconds with a trailing
+Z for the outgoing appointment expiry. The node enforces its local encryption
+requirement even if the legacy workspace setting is off.
+
+After an amendment to a rejected submission, match rejectedSnapshot to the
+last unsuccessful pair in the local log. A missing reference on a changed
+snapshot requires manual reconciliation. A new submission resets this reference.
+The four documented POST operations support durable receipts for the same call
+and key. Unknown operations stay outside automatic recovery.
+
 ## Heavy work on macOS
 
 For the isolated trial, export FLEX_HEAVY_LOCK as the same absolute private

@@ -4,6 +4,49 @@ const MANIFEST: &str = include_str!("../content-fields.json");
 const OPENAPI: &str = include_str!("fixtures/openapi.json");
 
 #[test]
+fn series_control_plane_has_explicit_classification_and_typed_routes() {
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let api: Value = serde_json::from_str(OPENAPI).unwrap();
+    let schemas = api["components"]["schemas"].as_object().unwrap();
+    let clear = manifest["clear"].as_array().unwrap();
+    for (name, schema) in schemas
+        .iter()
+        .filter(|(name, _)| name.starts_with("Series"))
+    {
+        for prop in schema["properties"].as_object().unwrap().keys() {
+            let row = json!({"schema":name, "property":prop});
+            assert_eq!(
+                clear.iter().filter(|entry| **entry == row).count(),
+                1,
+                "{name}.{prop}"
+            );
+        }
+    }
+    let root = "/api/v1/registry/items/{id}/series";
+    for (suffix, input) in [
+        ("", None),
+        ("/appointment", Some("SeriesGrant")),
+        ("/incident", Some("SeriesIncident")),
+        ("/review", Some("SeriesVerdict")),
+        ("/accept", Some("SeriesAccept")),
+    ] {
+        let method = if input.is_some() { "post" } else { "get" };
+        let op = &api["paths"][format!("{root}{suffix}")][method];
+        if let Some(name) = input {
+            assert_eq!(
+                op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+                format!("#/components/schemas/{name}")
+            );
+        }
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/SeriesState"
+        );
+    }
+    assert!(schemas["SeriesState"]["properties"]["rejectedSnapshot"].is_object());
+}
+
+#[test]
 fn zone_catalog_contract_has_one_content_field_and_explicit_clear_metadata() {
     let table: Value = serde_json::from_str(MANIFEST).unwrap();
     let fields = table["fields"].as_array().unwrap();

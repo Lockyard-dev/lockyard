@@ -78,6 +78,7 @@ struct State {
     refuse_release: Option<(u16, Value)>,
     refuse_registry_claim: bool,
     registry_submit_reply: Option<Value>,
+    series_reply: Option<(u16, Value)>,
     refuse_registry_accept: Option<(u16, Value)>,
     refuse_registry_create: Option<(u16, Value)>,
     refuse_registry_get: Option<(u16, Value)>,
@@ -533,6 +534,23 @@ fn route_reply(
 ) -> (u16, Value) {
     let route = path.split('?').next().unwrap_or_default();
     match (method, route) {
+        ("GET", "/api/v1/registry/items/D-1/series") if state.series_reply.is_some() => {
+            state.series_reply.clone().unwrap()
+        }
+        ("POST", path) if state.series_reply.is_some() && path.starts_with(SERIES_ROUTE) => {
+            let reason = match path.strip_prefix(SERIES_ROUTE).unwrap() {
+                "/appointment" => "appointed",
+                "/incident" => "incident_recorded",
+                "/review" => "review_recorded",
+                "/accept" => "done",
+                _ => return (404, json!({"code":"not_found"})),
+            };
+            let mut receipt = state.series_reply.as_ref().unwrap().1.clone();
+            receipt["reason"] = json!(reason);
+            receipt["canAccept"] = json!(false);
+            receipt["version"] = json!(10);
+            (200, receipt)
+        }
         ("POST", "/api/v1/registry/items/D-1/evidence")
             if state.registry_submit_reply.is_some() =>
         {
@@ -1641,6 +1659,228 @@ fn registry_submit_reports_warnings_in_cli_and_mcp() {
 }
 
 const COMMIT_EVIDENCE_WORKSPACE: &str = "00000000-0000-0000-0000-000000000001";
+
+const SERIES_ROUTE: &str = "/api/v1/registry/items/D-1/series";
+const SERIES_POLICY: [(&str, &str); 2] = [
+    ("LOCKYARD_REQUIRE_E2EE", "1"),
+    ("LOCKYARD_E2EE_WORKSPACE_ID", COMMIT_EVIDENCE_WORKSPACE),
+];
+
+fn required_series_view() -> Value {
+    json!({
+        "task":"D-1", "series":"D-1", "mode":"enforce", "version":9,
+        "appointment":"01J4QNTXXT9E7QBY3R2N6KX0AZ", "role":"lead", "risk":"ordinary",
+        "until":"2030-01-01T00:00:00+00:00", "snapshot":"c".repeat(64),
+        "commits":["a".repeat(40)], "reason":"await_reviews",
+        "required":["glm","grok"], "passed":[], "canAccept":false
+    })
+}
+
+fn required_series_cli(root: &Path, runtime: &Path, args: &[&str]) -> Output {
+    binary(root, runtime)
+        .envs(SERIES_POLICY)
+        .env("LOCKYARD_AGENT", "alice")
+        .env("LOCKYARD_TOKEN", "test-token")
+        .args(["--json", "task"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+// Exercise the wire contract. The fixture returns independent receipts, not grants
+// of authority; the server's assignment and acceptance tests cover role enforcement.
+#[test]
+fn required_series_cli_and_mcp_share_all_five_typed_operations() {
+    let server = Server::start();
+    let dir = cloud_project(&server);
+    let runtime = tempfile::tempdir().unwrap();
+    let (root, run) = (dir.path(), runtime.path());
+    required_catalog_fixture(&server, root, run);
+    let view = required_series_view();
+    server.state.lock().unwrap().series_reply = Some((200, view.clone()));
+    let read = json_of(&required_series_cli(root, run, &["series", "D-1"]));
+    let mcp = mcp_calls_env(
+        root,
+        run,
+        "full",
+        &[("task_series", json!({"id":"D-1"}))],
+        &SERIES_POLICY,
+    );
+    assert_eq!(mcp[0]["isError"], false, "{mcp:?}");
+    assert_eq!(read, mcp[0]["structuredContent"]);
+    assert_eq!(read["snapshot"], view["snapshot"]);
+    assert_eq!(read["until"], view["until"]);
+    assert_eq!(read["missing"], json!(["glm", "grok"]));
+    assert_eq!(read["sessionClaims"], json!([]));
+    assert_eq!(server.seen("GET", SERIES_ROUTE).len(), 2);
+
+    let operations = [
+        (
+            "appointment",
+            "appointed",
+            json!({
+                "members":[{"task":"D-1","risk":"ordinary","contributors":[]}],
+                "lead":{"token":"00000000-0000-0000-0000-000000000002","session":"alice"},
+                "until":"2030-01-01T00:00:00.000Z","decision":"META-0889","revoked":false,
+                "previous":view["appointment"]
+            }),
+        ),
+        (
+            "incident",
+            "incident_recorded",
+            json!({
+                "snapshot":view["snapshot"],"provider":"glm","kind":"technical","evidence":"ticket-1"
+            }),
+        ),
+        (
+            "review",
+            "review_recorded",
+            json!({
+                "snapshot":view["snapshot"],"report":"report-1","verdict":"pass","high":0,"criteriaMet":true
+            }),
+        ),
+        (
+            "accept",
+            "done",
+            json!({"snapshot":view["snapshot"],"version":9}),
+        ),
+    ];
+    for (index, (action, reason, payload)) in operations.into_iter().enumerate() {
+        let key = format!("01J4QNTXXT9E7QBY3R2N6KX0B{index}");
+        let path = run.join("series.json");
+        std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let written = json_of(&required_series_cli(
+            root,
+            run,
+            &[
+                "series-write",
+                "D-1",
+                action,
+                "--payload",
+                path.to_str().unwrap(),
+                "--key",
+                &key,
+            ],
+        ));
+        let repeat = mcp_calls_env(
+            root,
+            run,
+            "full",
+            &[(
+                "task_series_write",
+                json!({"id":"D-1","action":action,"key":key,"payload":payload}),
+            )],
+            &SERIES_POLICY,
+        );
+        assert_eq!(repeat[0]["isError"], false, "{repeat:?}");
+        assert_eq!(written, repeat[0]["structuredContent"]);
+        assert_eq!(written["idempotency_key"], key);
+        assert_eq!(written["receipt"]["reason"], reason);
+        let posts = server.seen("POST", &format!("{SERIES_ROUTE}/{action}"));
+        assert_eq!(posts.len(), 2, "{action}");
+        for post in posts {
+            assert_eq!(post.key.as_deref(), Some(key.as_str()));
+            assert_eq!(post.body, payload);
+        }
+    }
+    assert!(
+        !server
+            .seen("GET", "/api/v1/workspace/encryption")
+            .is_empty()
+    );
+}
+
+#[test]
+fn required_series_refusals_never_send_payload_or_legacy_transition() {
+    let server = Server::start();
+    let dir = cloud_project(&server);
+    let runtime = tempfile::tempdir().unwrap();
+    let (root, run) = (dir.path(), runtime.path());
+    required_catalog_fixture(&server, root, run);
+    let view = required_series_view();
+    let valid = json!({"snapshot":view["snapshot"],"report":"report-1","verdict":"pass","high":0,"criteriaMet":true});
+    let mut bad_format = view.clone();
+    bad_format["mode"] = json!("unknown");
+    let mut unknown_field = valid.clone();
+    unknown_field["comment"] = json!("private free text");
+    let mut invalid_reference = valid.clone();
+    invalid_reference["report"] = json!("private free text");
+    for (index, (code, reply, payload, policy)) in [
+        (
+            404,
+            json!({"error":{"code":"not_found","message":"not found"}}),
+            valid.clone(),
+            "required",
+        ),
+        (200, bad_format, valid.clone(), "required"),
+        (200, view.clone(), unknown_field, "required"),
+        (200, view.clone(), invalid_reference.clone(), "required"),
+        // Node policy still applies when the legacy workspace preference is off.
+        (200, view.clone(), invalid_reference, "off"),
+        (200, view, valid, "mismatch"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("01J4QNTXXT9E7QBY3R2N6KX0C{index}");
+        {
+            let mut state = server.state.lock().unwrap();
+            state.series_reply = Some((code, reply));
+            state.seen.clear();
+            if policy == "off" {
+                state.encryption_key_id = None;
+            } else if policy == "mismatch" {
+                state.encryption_key_id = Some("wrong-fixture-key".into());
+            }
+        }
+        if code == 404 {
+            let read = json_of(&required_series_cli(root, run, &["series", "D-1"]));
+            assert_eq!(read["reason"], "series_or_task_unavailable");
+            assert_eq!(read["canAccept"], false);
+        }
+        let path = run.join("reject.json");
+        std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let out = required_series_cli(
+            root,
+            run,
+            &[
+                "series-write",
+                "D-1",
+                "review",
+                "--payload",
+                path.to_str().unwrap(),
+                "--key",
+                &key,
+            ],
+        );
+        assert!(!out.status.success(), "CLI case {index}");
+        let answers = mcp_calls_env(
+            root,
+            run,
+            "full",
+            &[(
+                "task_series_write",
+                json!({"id":"D-1","action":"review","key":key,"payload":payload}),
+            )],
+            &SERIES_POLICY,
+        );
+        assert_eq!(answers[0]["isError"], true, "MCP case {index}");
+        let state = server.state.lock().unwrap();
+        assert!(
+            !state
+                .seen
+                .iter()
+                .any(|r| r.method != "GET" && r.path.starts_with("/api/v1/registry/")),
+            "case {index}"
+        );
+        assert!(
+            !state
+                .seen
+                .iter()
+                .any(|r| r.body.to_string().contains("private free text"))
+        );
+    }
+}
 
 fn git_evidence_fixture(checkout: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
