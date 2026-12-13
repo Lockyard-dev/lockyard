@@ -806,7 +806,14 @@ fn check(checks: &mut Vec<Value>, name: &str, state: &str, message: &str) {
 }
 
 fn codex_patch_check(report: &Value) -> Value {
-    let registered = report["files"][1]["ok"] == true;
+    let registered = report["files"].as_array().is_some_and(|files| {
+        let mut hooks = files.iter().filter(|file| {
+            file["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).ends_with(".codex/hooks.json"))
+        });
+        hooks.next().is_some_and(|file| file["ok"] == true) && hooks.next().is_none()
+    });
     let message = if registered {
         crate::setup::CODEX_HOOK_SCOPE
     } else {
@@ -1222,6 +1229,14 @@ mod tests {
         let check = setup(SetupAction::Check);
         assert_eq!(check["ok"], true);
         let diagnostic = codex_patch_check(&check);
+        let mut reordered = check.clone();
+        reordered["files"].as_array_mut().unwrap().reverse();
+        assert_eq!(codex_patch_check(&reordered), diagnostic);
+        let unrelated = json!({"files":[{}, {"path":"other/hooks.json", "ok":true}]});
+        assert_eq!(codex_patch_check(&unrelated)["registered"], false);
+        let managed = json!({"path":".codex/hooks.json", "ok":true});
+        let duplicate = json!({"files":[managed, managed]});
+        assert_eq!(codex_patch_check(&duplicate)["registered"], false);
         assert_eq!(diagnostic["registered"], true);
         assert_eq!(diagnostic["runtime_verified"], false);
         assert_eq!(diagnostic["shell_writes_covered"], false);
