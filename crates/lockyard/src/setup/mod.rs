@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 /// Suffix of the copy taken before a file is changed.
 pub const BACKUP_SUFFIX: &str = ".lockyard-backup";
 
+pub const CODEX_HOOK_SCOPE: &str = "Codex apply_patch requires exclusive claims under the event session_id. MCP may use a different session. Shell writes are outside this hook. Runtime support is unconfirmed. Reload and approve the project hook, then verify both a denied unclaimed patch and a permitted patch under the matching session.";
+
 /// An agent tool Lockyard can configure.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -68,7 +70,7 @@ pub struct Site {
     pub home: PathBuf,
     pub codex_home: PathBuf,
     pub copilot_home: PathBuf,
-    /// Claude Code's project settings, the one file that carries a blocking hook.
+    /// Claude Code's project settings.
     pub claude_settings: PathBuf,
     /// Folders searched for a client's executable.
     pub command_path: Vec<PathBuf>,
@@ -154,14 +156,10 @@ impl Client {
     }
 
     /// The file that wires the blocking pre-edit hook, for the clients that document one.
-    ///
-    /// Only Claude Code is wired automatically. The others get `lockyard hook <client>` in
-    /// `setup --print`, because we have not confirmed a pre-edit hook that can refuse an edit in
-    /// their published documentation, and a hook that cannot refuse is worse than none: it would
-    /// look like a lock and let the edit through.
     fn hook(self, site: &Site) -> Option<PathBuf> {
         match self {
             Self::Claude => Some(site.claude_settings.clone()),
+            Self::Codex => Some(site.root.join(".codex/hooks.json")),
             _ => None,
         }
     }
@@ -206,6 +204,10 @@ impl Client {
             ),
         };
         match self.hook(site) {
+            Some(path) if self == Self::Codex => text.push_str(&format!(
+                "\n\nAdd to {}:\n{}\n{}",
+                path.display(), merge::codex_hooks_set("hooks.json", None).unwrap_or_default().trim_end(), CODEX_HOOK_SCOPE
+            )),
             Some(path) => text.push_str(&format!(
                 "\n\nAdd to {}:\n{}",
                 path.display(),
@@ -227,7 +229,7 @@ impl Client {
                 "\n\nCursor does not start this MCP server until you enable lockyard in Settings → MCP (the approval card). Reload without that approval leaves it off. Lockyard cannot approve itself.",
             );
         }
-        if self != Self::Claude {
+        if !matches!(self, Self::Claude | Self::Codex) {
             text.push_str("\n\nSet LOCKYARD_AGENT to a unique name for each agent.");
         }
         text
@@ -358,15 +360,25 @@ pub fn plan_client(client: Client, site: &Site, uninstall: bool) -> Result<Vec<C
 
     if let Some(path) = client.hook(site) {
         let shown = path.display().to_string();
+        let set_hook = if client == Client::Codex {
+            merge::codex_hooks_set
+        } else {
+            merge::claude_hooks_set
+        };
+        let remove_hook = if client == Client::Codex {
+            merge::codex_hooks_remove
+        } else {
+            merge::claude_hooks_remove
+        };
         let before = read(&path)?;
         let after = match (&before, uninstall) {
             (None, true) => None,
-            (current, false) => Some(merge::claude_hooks_set(&shown, current.as_deref())?),
-            (Some(current), true) => merge::claude_hooks_remove(&shown, current)?,
+            (current, false) => Some(set_hook(&shown, current.as_deref())?),
+            (Some(current), true) => remove_hook(&shown, current)?,
         };
         let after = if uninstall {
             restore_if_unchanged(&path, before.as_deref(), after, |original| {
-                merge::claude_hooks_set(&shown, Some(original))
+                set_hook(&shown, Some(original))
             })?
         } else {
             after
@@ -599,14 +611,20 @@ pub fn inspect(client: Client, site: &Site) -> Result<Vec<Finding>> {
     ));
     if let Some(path) = client.hook(site) {
         let text = read(&path)?.unwrap_or_default();
-        let wired = merge::claude_hooks_present(&text);
+        let wired = if client == Client::Codex {
+            merge::codex_hooks_present(&text)
+        } else {
+            merge::claude_hooks_present(&text)
+        };
         findings.push(Finding::new(
             format!("{} edit hook", client.label()),
             wired,
             format!(
                 "{} {}",
                 path.display(),
-                if wired {
+                if wired && client == Client::Codex {
+                    CODEX_HOOK_SCOPE
+                } else if wired {
                     "runs `lockyard hook claude`"
                 } else {
                     "does not run the hook; edits are not blocked"

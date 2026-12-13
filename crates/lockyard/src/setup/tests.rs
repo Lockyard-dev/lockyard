@@ -263,7 +263,31 @@ fn planned_path(changes: &[Change], part: &str) -> PathBuf {
 }
 
 #[test]
-fn every_client_plans_its_own_files_and_only_claude_gets_a_hook() {
+fn codex_patch_legacy_setup_and_doctor_keep_other_registrations() {
+    let (_dir, site) = site();
+    let path = site.root.join(".codex/hooks.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"mine"}]}]}}"#;
+    fs::write(&path, original).unwrap();
+    install(Client::Codex, &site);
+    assert!(merge::codex_hooks_present(&read_text(&path)));
+    assert!(
+        install(Client::Codex, &site)
+            .iter()
+            .all(|entry| entry.action == "unchanged")
+    );
+    let findings = inspect(Client::Codex, &site).unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.detail.contains("unconfirmed"))
+    );
+    apply(&plan(&[Client::Codex], &site, true).unwrap(), false).unwrap();
+    assert_eq!(read_text(&path), original);
+}
+
+#[test]
+fn every_client_plans_its_own_files_and_claude_and_codex_get_hooks() {
     let (_dir, site) = site();
     let expected = [
         (Client::Claude, ".mcp.json", "CLAUDE.md"),
@@ -279,7 +303,7 @@ fn every_client_plans_its_own_files_and_only_claude_gets_a_hook() {
     for (client, mcp, instructions) in expected {
         let changes = plan(&[client], &site, false).unwrap();
         let parts: Vec<&str> = changes.iter().map(|change| change.part).collect();
-        if client == Client::Claude {
+        if matches!(client, Client::Claude | Client::Codex) {
             assert_eq!(parts, ["mcp", "hook", "instructions"], "{client}");
         } else {
             assert_eq!(parts, ["mcp", "instructions"], "{client}");
@@ -411,7 +435,9 @@ fn the_printed_snippet_names_the_same_files_the_run_writes() {
                 change.path.display()
             );
         }
-        if client != Client::Claude {
+        if client == Client::Codex {
+            assert!(snippet.contains(CODEX_HOOK_SCOPE));
+        } else if client != Client::Claude {
             assert!(
                 snippet.contains("No blocking pre-edit hook"),
                 "{client} must say plainly that edits are not blocked"

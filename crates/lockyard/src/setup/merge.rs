@@ -138,6 +138,79 @@ pub const CLAUDE_HOOK_EVENTS: [(&str, Option<&str>); 4] = [
 /// The command Claude Code runs for every one of those events.
 pub const CLAUDE_HOOK_COMMAND: &str = "lockyard hook claude";
 
+pub const CODEX_HOOK_COMMAND: &str = "lockyard hook codex";
+
+pub fn codex_hook() -> Value {
+    json!({"matcher":"^apply_patch$", "hooks":[{"type":"command","command":CODEX_HOOK_COMMAND,"timeout":5}]})
+}
+
+pub fn codex_hooks_present(current: &str) -> bool {
+    serde_json::from_str::<Value>(current).is_ok_and(|value| {
+        value
+            .pointer("/hooks/PreToolUse")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| entries.contains(&codex_hook()))
+    })
+}
+
+pub fn codex_hooks_set(path: &str, current: Option<&str>) -> Result<String> {
+    let mut map = parse_object(path, current.unwrap_or(""))?;
+    let invalid = || {
+        Error::Invalid(format!(
+            "invalid {path} PreToolUse configuration; preserving it"
+        ))
+    };
+    let hooks = map
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(invalid)?;
+    let entries = hooks
+        .entry("PreToolUse")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(invalid)?;
+    if entries.contains(&codex_hook()) {
+        return Ok(current.unwrap_or_default().to_string());
+    }
+    if entries
+        .iter()
+        .any(|entry| hook_runs(entry, CODEX_HOOK_COMMAND))
+    {
+        return Err(Error::Invalid(format!(
+            "customized Lockyard hook in {path}; preserving it"
+        )));
+    }
+    entries.push(codex_hook());
+    render(&map)
+}
+
+pub fn codex_hooks_remove(path: &str, current: &str) -> Result<Option<String>> {
+    if !codex_hooks_present(current) {
+        return Ok(Some(current.to_owned()));
+    }
+    let mut map = parse_object(path, current)?;
+    let hooks = map
+        .get_mut("hooks")
+        .and_then(Value::as_object_mut)
+        .expect("checked hooks");
+    let entries = hooks
+        .get_mut("PreToolUse")
+        .and_then(Value::as_array_mut)
+        .expect("checked PreToolUse");
+    entries.retain(|entry| entry != &codex_hook());
+    if entries.is_empty() {
+        hooks.remove("PreToolUse");
+    }
+    if hooks.is_empty() {
+        map.remove("hooks");
+    }
+    if map.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(render(&map)?))
+}
+
 fn hook_runs(entry: &Value, command: &str) -> bool {
     entry
         .get("hooks")

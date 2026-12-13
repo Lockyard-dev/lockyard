@@ -128,7 +128,7 @@ fn json_mcp_entries(claude: bool) -> Vec<Entry> {
 }
 
 fn specs(root: &Path, client: &str, home: &Path, codex_home: Option<&Path>) -> Result<Vec<Spec>> {
-    let root = if matches!(client, "claude" | "cursor") {
+    let root = if matches!(client, "claude" | "cursor" | "codex") {
         canonical_base(root)?
     } else {
         root.to_path_buf()
@@ -168,16 +168,28 @@ fn specs(root: &Path, client: &str, home: &Path, codex_home: Option<&Path>) -> R
             toml: false,
             json_mcp: Some(crate::setup::Client::Cursor),
         }]),
-        "codex" => Ok(vec![Spec {
-            path: match codex_home {
-                Some(base) => canonical_base(base)?,
-                None => canonical_base(home)?.join(".codex"),
-            }
-            .join("config.toml"),
-            entries: vec![codex_entry()],
-            toml: true,
-            json_mcp: None,
-        }]),
+        "codex" => Ok(vec![
+            Spec {
+                path: match codex_home {
+                    Some(base) => canonical_base(base)?,
+                    None => canonical_base(home)?.join(".codex"),
+                }
+                .join("config.toml"),
+                entries: vec![codex_entry()],
+                toml: true,
+                json_mcp: None,
+            },
+            Spec {
+                path: root.join(".codex/hooks.json"),
+                entries: vec![Entry {
+                    path: vec!["hooks".into(), "PreToolUse".into()],
+                    value: merge::codex_hook(),
+                    append: true,
+                }],
+                toml: false,
+                json_mcp: None,
+            },
+        ]),
         _ => Err(invalid("client must be claude, codex or cursor")),
     }
 }
@@ -304,7 +316,7 @@ fn insert_entry(value: &mut Value, item: &Entry) -> Result<bool> {
             found["hooks"].as_array().is_some_and(|hooks| {
                 hooks
                     .iter()
-                    .any(|hook| hook["command"].as_str() == Some("lockyard hook claude"))
+                    .any(|hook| hook["command"] == item.value["hooks"][0]["command"])
             })
         }) {
             return Err(invalid(
@@ -777,13 +789,34 @@ fn setup_selected(
     let files: Vec<Value> = specs(root, client, home, codex_home)?.iter().map(|spec| {
         execute(spec, action).unwrap_or_else(|error| json!({"path":spec.path,"status":"failed","ok":false,"message":error.to_string()}))
     }).collect();
+    let enforcement = match client {
+        "claude" => "edit tools and heavy-command hooks; unknown state refuses edits",
+        "codex" => crate::setup::CODEX_HOOK_SCOPE,
+        _ => "MCP only; edit enforcement is not installed",
+    };
     Ok(
-        json!({"client":client,"action":action.name(),"ok":files.iter().all(|file|file["ok"]==true),"files":files,"enforcement":if client=="claude" {"edit tools and heavy-command hooks; unknown state refuses edits"} else {"MCP only; edit enforcement is not installed"},"note":"Configuration presence does not prove the client loaded it. Run doctor --smoke and restart or reload the client."}),
+        json!({"client":client,"action":action.name(),"ok":files.iter().all(|file|file["ok"]==true),
+        "files":files,"enforcement":enforcement,
+        "note":"Configuration presence does not prove the client loaded it. Run doctor --smoke and restart or reload the client."}),
     )
 }
 
 fn check(checks: &mut Vec<Value>, name: &str, state: &str, message: &str) {
     checks.push(json!({"name":name,"state":state,"message":message}));
+}
+
+fn codex_patch_check(report: &Value) -> Value {
+    let registered = report["files"][1]["ok"] == true;
+    let message = if registered {
+        crate::setup::CODEX_HOOK_SCOPE
+    } else {
+        "Missing or incompatible Codex apply_patch registration. Edit blocking is unavailable."
+    };
+    json!({
+        "name":"edit_enforcement", "state":if registered {"warning"} else {"failed"},
+        "registered":registered, "runtime_verified":false, "session_source":"session_id",
+        "shell_writes_covered":false, "message":message
+    })
 }
 
 /// Diagnostics do not send credentials to a network endpoint or change project/client settings.
@@ -901,16 +934,20 @@ pub fn doctor(cwd: &Path, agent: Option<&str>, client: Option<&str>, smoke: bool
                 "Client configuration is missing, incompatible, or modified. Inspect lockyard setup CLIENT --preview."
             },
         );
-        check(
-            &mut checks,
-            "edit_enforcement",
-            if client == "claude" { "ok" } else { "warning" },
-            if client == "claude" {
-                "Claude hook definitions are checked alongside MCP configuration; runtime activation still requires a real edit check."
-            } else {
-                "This integration installs MCP only, not edit enforcement."
-            },
-        );
+        if client == "codex" {
+            checks.push(codex_patch_check(&report));
+        } else {
+            check(
+                &mut checks,
+                "edit_enforcement",
+                if client == "claude" { "ok" } else { "warning" },
+                if client == "claude" {
+                    "Claude hook definitions are checked alongside MCP configuration; runtime activation still requires a real edit check."
+                } else {
+                    "This integration installs MCP only, not edit enforcement."
+                },
+            );
+        }
     }
     let smoke_report = if smoke { Some(local_smoke()?) } else { None };
     if let Some(report) = &smoke_report {
@@ -1141,6 +1178,9 @@ pub fn text(report: &Value) -> String {
                     .unwrap_or_default()
             ));
         }
+        if report["client"] == "codex" {
+            lines.push(crate::setup::CODEX_HOOK_SCOPE.into());
+        }
         if let Some(note) = report["note"].as_str() {
             lines.push(note.into());
         }
@@ -1156,6 +1196,46 @@ use std::fs::OpenOptions;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_patch_project_registration_is_repeatable_and_removes_only_its_own_entry() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = project.path().join(".codex/hooks.json");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let initial = json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"mine"}]}]}});
+        fs::write(&path, initial.to_string()).unwrap();
+        let setup = |action| setup_at(project.path(), "codex", action, home.path()).unwrap();
+        assert_eq!(
+            setup(SetupAction::Preview)["files"][1]["would_change"],
+            true
+        );
+        assert!(!sidecar(&path).exists());
+        assert_eq!(
+            codex_patch_check(&setup(SetupAction::Check))["registered"],
+            false
+        );
+        assert_eq!(setup(SetupAction::Apply)["ok"], true);
+        let first = fs::read_to_string(&path).unwrap();
+        assert!(merge::codex_hooks_present(&first));
+        assert_eq!(first.matches(merge::CODEX_HOOK_COMMAND).count(), 1);
+        let check = setup(SetupAction::Check);
+        assert_eq!(check["ok"], true);
+        let diagnostic = codex_patch_check(&check);
+        assert_eq!(diagnostic["registered"], true);
+        assert_eq!(diagnostic["runtime_verified"], false);
+        assert_eq!(diagnostic["shell_writes_covered"], false);
+        assert_eq!(diagnostic["state"], "warning");
+        assert!(text(&check).contains("unconfirmed"));
+        assert!(text(&check).contains("Shell writes"));
+        assert_eq!(setup(SetupAction::Apply)["files"][1]["would_change"], false);
+        assert_eq!(fs::read_to_string(&path).unwrap(), first);
+        assert_eq!(setup(SetupAction::Remove)["ok"], true);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+            initial
+        );
+    }
 
     #[test]
     fn json_merge_is_repeatable_and_remove_preserves_user_entries() {

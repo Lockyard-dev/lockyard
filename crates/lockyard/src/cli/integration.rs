@@ -43,16 +43,20 @@ pub(super) fn run_hook(command: HookCommand, agent: Option<String>, cwd: &Path) 
     let mut input = String::new();
     let read = std::io::stdin().read_to_string(&mut input);
     let mut out = std::io::stdout().lock();
-    let answer = read.map_err(Error::Io).and_then(|_| {
-        hook::run(
-            tool,
-            &input,
-            agent.or_else(env_agent_explicit),
-            cwd,
-            now_ms(),
-            &mut out,
-        )
-    });
+    let answer = if tool == hook::Tool::Codex && read.is_err() {
+        hook::run(tool, "", None, cwd, now_ms(), &mut out)
+    } else {
+        read.map_err(Error::Io).and_then(|_| {
+            hook::run(
+                tool,
+                &input,
+                agent.or_else(env_agent_explicit),
+                cwd,
+                now_ms(),
+                &mut out,
+            )
+        })
+    };
     // Parsed PreToolUse edits turn failed checks into permission denials in hook::run.
     // Mail and presence stay advisory; keep their failures visible for troubleshooting.
     if let Err(error) = answer {
@@ -71,10 +75,11 @@ pub(super) fn setup(client: SetupClient) -> String {
         SetupClient::Codex => vec![
             "Add to ~/.codex/config.toml:\n[mcp_servers.lockyard]\ncommand = \"lockyard\"\nargs = [\"mcp\"]"
                 .to_string(),
+            format!("Add to .codex/hooks.json:\n{}\n{}", setup::merge::codex_hooks_set("hooks.json", None).unwrap_or_default(), setup::CODEX_HOOK_SCOPE),
         ],
         SetupClient::Cursor => vec![format!("Add to .cursor/mcp.json:\n{server}")],
     };
-    if !matches!(client, SetupClient::Claude) {
+    if matches!(client, SetupClient::Cursor) {
         sections.push("Set LOCKYARD_AGENT to a unique name for each agent.".to_string());
     }
     sections.join("\n\n")
@@ -162,9 +167,15 @@ pub(super) fn run_setup(args: SetupArgs, cwd: &Path) -> Result<Output> {
         text.push_str("\n\nRestart the clients you had open.");
         if clients
             .iter()
-            .any(|client| *client != setup::Client::Claude)
+            .any(|client| !matches!(client, setup::Client::Claude | setup::Client::Codex))
         {
-            text.push_str(" Set LOCKYARD_AGENT to a unique name for each non-Claude agent.");
+            text.push_str(
+                " Set LOCKYARD_AGENT to a unique name for each Cursor, Gemini or Copilot agent.",
+            );
+        }
+        if clients.contains(&setup::Client::Codex) {
+            text.push(' ');
+            text.push_str(setup::CODEX_HOOK_SCOPE);
         }
     }
     if !args.uninstall {

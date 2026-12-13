@@ -1,0 +1,200 @@
+// Copyright 2026 The Lockyard Authors. Licensed under the Apache License, Version 2.0.
+
+use super::*;
+use crate::hook::{Tool, run};
+
+fn event(store: &Store, body: &str) -> Value {
+    json!({"hook_event_name":"PreToolUse","session_id":"me","tool_name":"apply_patch",
+        "cwd":store.root(),"tool_input":{"command":format!("*** Begin Patch\n{body}\n*** End Patch\n")}})
+}
+
+fn denied(input: &Value, agent: Option<&str>, now: i64) -> bool {
+    let mut out = Vec::new();
+    run(
+        Tool::Codex,
+        &input.to_string(),
+        agent.map(str::to_owned),
+        Path::new("/"),
+        now,
+        &mut out,
+    )
+    .unwrap();
+    if out.is_empty() {
+        return false;
+    }
+    let decision: Value = serde_json::from_slice(&out).unwrap();
+    let payload = &decision["hookSpecificOutput"];
+    assert_eq!(payload["hookEventName"], "PreToolUse");
+    assert_eq!(payload["permissionDecision"], "deny");
+    assert!(
+        payload["permissionDecisionReason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+    );
+    true
+}
+
+#[test]
+fn all_operations_require_own_exclusive_coverage_of_every_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::init(dir.path()).unwrap();
+    store
+        .claim("me", &[ZonePath::stored("owned".into())], "", 5, 1)
+        .unwrap();
+    store
+        .claim("other", &[ZonePath::stored("held".into())], "", 5, 1)
+        .unwrap();
+    for (prefix, should_deny) in [("held", true), ("free", true), ("owned", false)] {
+        for body in [
+            format!("*** Add File: {prefix}/new dir/add.rs\n+ok"),
+            format!("*** Delete File: {prefix}/delete.rs"),
+            format!("*** Update File: {prefix}/edit.rs\n@@\n-one\n+two"),
+            format!("*** Update File: owned/file\n*** Move to: {prefix}/new\n@@\n-x\n+y"),
+            format!("*** Update File: {prefix}/old\n*** Move to: owned/new\n@@\n-x\n+y"),
+            format!(
+                "*** Add File: owned/doc\n+*** Delete File: held/x\n*** Delete File: {prefix}/x"
+            ),
+        ] {
+            let mut input = event(&store, &body);
+            assert_eq!(denied(&input, None, 2), should_deny, "{body}");
+            let patch = input["tool_input"]["command"].as_str().unwrap();
+            input["tool_input"]["command"] =
+                json!(format!("<<'EOF'\n{patch}EOF").replace('\n', "\r\n"));
+            assert_eq!(denied(&input, Some("me"), 2), should_deny, "{body}");
+        }
+    }
+    let mut input = event(&store, "*** Add File: owned/ok\n+data");
+    assert!(denied(&input, None, 300001));
+    assert!(denied(&input, Some("other"), 2));
+    input["session_id"] = Value::Null;
+    assert!(denied(&input, Some("me"), 2));
+}
+
+#[test]
+fn rejects_ambiguous_paths_broken_hunks_and_missing_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::init(dir.path()).unwrap();
+    store
+        .claim("me", &[ZonePath::stored(".".into())], "", 5, 1)
+        .unwrap();
+    for body in [
+        "",
+        "*** Delete File: ",
+        "*** Update File: doc\n@@",
+        "*** Add File: a\nbogus",
+        "*** Delete File: ../other",
+        "*** Delete File: doc\n*** Unexpected: b",
+        "*** Update File: a\n@@\n@@\n+x",
+        "*** Update File: a\n*** Move to: \n+x",
+        "*** Update File: a\n@@\n+x\n *** Delete File: hidden",
+        "*** Delete File: a\n*** End Patch\n*** Begin Patch\n*** Delete File: b",
+    ] {
+        assert!(denied(&event(&store, body), None, 2), "{body}");
+    }
+    let mut input = event(&store, "*** Delete File: doc");
+    input["tool_input"]["command"] = json!({"unexpected":true});
+    assert!(denied(&input, None, 2));
+    assert!(denied(&json!({}), None, 2));
+    assert!(denied(&json!({"hook_event_name":"PreToolUse"}), None, 2));
+    let mut input = event(&store, "*** Delete File: doc");
+    let no_project = tempfile::tempdir().unwrap();
+    input["cwd"] = json!(no_project.path());
+    assert!(denied(&input, None, 2));
+    let mut out = Vec::new();
+    run(Tool::Codex, "{", None, store.root(), 2, &mut out).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out).unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlinks_and_accepts_absolute_and_nested_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::init(dir.path()).unwrap();
+    store
+        .claim("me", &[ZonePath::stored("owned".into())], "", 5, 1)
+        .unwrap();
+    let owned = store.root().join("owned");
+    std::fs::create_dir(&owned).unwrap();
+    std::os::unix::fs::symlink("../missing", owned.join("alias")).unwrap();
+    assert!(denied(
+        &event(&store, "*** Add File: owned/alias/a\n+x"),
+        None,
+        2
+    ));
+    let file = owned.join("new/child");
+    assert!(!denied(
+        &event(&store, &format!("*** Add File: {}\n+x", file.display())),
+        None,
+        2
+    ));
+    let mut input = event(&store, "*** Add File: new/child\n+x");
+    input["cwd"] = json!(owned);
+    assert!(!denied(&input, None, 2));
+}
+
+#[test]
+fn shared_partial_and_foreign_grants_are_not_authority() {
+    let mut claim: Claim = serde_json::from_value(json!({
+        "id":7, "session":"me", "mode":"exclusive", "expires_at":"2030-01-01T00:00:00Z",
+        "paths":["src/file", "dir"], "excluded_paths":["dir/gap"]
+    }))
+    .unwrap();
+    let path = ZonePath::stored("src/file".into());
+    assert!(expiry(&claim, "me", &path).is_some());
+    assert!(expiry(&claim, "other", &path).is_none());
+    assert!(expiry(&claim, "me", &ZonePath::stored("src".into())).is_none());
+    assert!(expiry(&claim, "me", &ZonePath::stored("dir/gap/file".into())).is_none());
+    claim.mode = ClaimMode::Shared;
+    assert!(expiry(&claim, "me", &path).is_none());
+    claim.mode = ClaimMode::Exclusive;
+    claim.holder_available = Some(false);
+    assert!(expiry(&claim, "me", &path).is_none());
+}
+
+#[test]
+fn cloud_requires_current_server_fence_and_exact_answers() {
+    struct Fixture {
+        mode: Value,
+        reply: Option<Value>,
+    }
+    impl Transport for Fixture {
+        fn call(&self, request: &Call) -> std::result::Result<Value, ClientError> {
+            assert_eq!(request.session, "me");
+            if request.path == "/api/v1/zones/claims?session=me" {
+                return Ok(
+                    json!([{"id":1,"session":"me","paths":["src"],"mode":self.mode,"expires_at":100000,"fence":17,"holder_available":true}]),
+                );
+            }
+            assert_eq!(request.path, "/api/v1/zones/check");
+            assert_eq!(
+                request.body,
+                Some(json!({"paths":["src/new"], "mode":"exclusive", "fence":17}))
+            );
+            self.reply
+                .clone()
+                .ok_or_else(|| ClientError::Transport("unreachable".into()))
+        }
+    }
+    let paths = BTreeSet::from(["src/new".to_string()]);
+    let verify_reply = |mode, reply| {
+        let backend = CloudBackend::new(PatchTransport(Fixture { mode, reply }), "me");
+        verify(&backend, Mode::Cloud, "me", &paths, 1, Instant::now())
+    };
+    let own = json!([{"path":"src/new","mode":"exclusive","status":"own"}]);
+    assert!(verify_reply(json!("exclusive"), Some(own.clone())).unwrap());
+    assert!(!verify_reply(json!("shared"), Some(own.clone())).unwrap());
+    assert!(verify_reply(Value::Null, Some(own)).is_err());
+    assert!(verify_reply(json!("exclusive"), None).is_err());
+    for reply in [
+        json!([]),
+        json!([{"path":"src/new","status":"own"}]),
+        json!([{"path":"src/new","mode":"exclusive","status":"free"}]),
+        json!([{"path":"src/new","mode":"exclusive","status":"held"}]),
+        json!([{"path":"src/other","mode":"exclusive","status":"own"}]),
+    ] {
+        assert!(!verify_reply(json!("exclusive"), Some(reply)).unwrap());
+    }
+}

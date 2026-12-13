@@ -219,6 +219,7 @@ impl Port for LocalPort {
 }
 
 mod cloud;
+mod codex_patch;
 /// Reads one event from `input` and writes the hook's answer to `out`.
 pub fn run(
     tool: Tool,
@@ -229,8 +230,26 @@ pub fn run(
     out: &mut dyn Write,
 ) -> Result<()> {
     let Ok(mut event) = serde_json::from_str::<Value>(input) else {
+        if tool == Tool::Codex {
+            return codex_patch::unreadable(out);
+        }
         return Ok(());
     };
+    if tool == Tool::Codex {
+        let Some(moment) = event["hook_event_name"].as_str() else {
+            return codex_patch::unreadable(out);
+        };
+        if moment == "PreToolUse"
+            && event["tool_name"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return codex_patch::unreadable(out);
+        }
+        if event["tool_name"] == "apply_patch" && moment != "PostToolUse" {
+            return codex_patch::guard(&event, agent_override.as_deref(), now, out);
+        }
+    }
     if tool == Tool::Cursor {
         normalize_cursor(&mut event);
     }
