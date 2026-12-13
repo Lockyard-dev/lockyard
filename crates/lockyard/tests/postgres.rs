@@ -11,24 +11,33 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
-fn cli(root: &Path, create: bool) -> Command {
+fn command(root: &Path, create: bool, json: bool) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_lockyard"));
-    cmd.current_dir(root)
-        .env_clear()
-        .env("PATH", root)
-        .arg("--json");
+    cmd.current_dir(root).env_clear().env("PATH", root);
+    if json {
+        cmd.arg("--json");
+    }
     if create {
         cmd.args(["db", "create-postgres"]);
     } else {
         cmd.arg("doctor");
     }
-    cmd.arg("--postgres-socket").arg(root).args([
-        "--postgres-port",
-        "56431",
-        "--postgres-role",
-        "tester",
-    ]);
+    cmd.arg("--postgres-socket")
+        .arg(root)
+        .arg("--postgres-port")
+        .arg(port().to_string())
+        .args(["--postgres-role", "tester"]);
     cmd
+}
+
+// No TCP listener. Each run has a private Unix socket directory; vary the port
+// as well so simultaneous clusters do not share a port-derived IPC identifier.
+fn port() -> u32 {
+    49152 + std::process::id() % 16384
+}
+
+fn cli(root: &Path, create: bool) -> Command {
+    command(root, create, true)
 }
 
 fn stub(root: &Path, tool: &str, code: &str) {
@@ -52,7 +61,7 @@ fn doctor_uses_read_only_psql_without_inherited_settings_or_server_diagnostics()
         r#"
 test -z "${PGSERVICE-}${PGPASSWORD-}"
 case "$PGOPTIONS" in *default_transaction_read_only=on*) ;; *) exit 1 ;; esac
-case "$*" in *"--port 56431 --username tester"*"--dbname probe"*) ;; *) exit 1 ;; esac
+case "$*" in *"--port "*" --username tester"*"--dbname probe"*) ;; *) exit 1 ;; esac
 /bin/cat > probe.sql
 echo private-diagnostic >&2
 echo '{"database":"probe","encoding":"UTF8","ctype":"C.UTF-8","cyrillic_letters":true,"trigrams":null}'
@@ -74,13 +83,88 @@ echo '{"database":"probe","encoding":"UTF8","ctype":"C.UTF-8","cyrillic_letters"
 }
 
 #[test]
+fn doctor_requires_letters_even_with_nonempty_trigrams_and_formats_plain_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    stub(
+        root,
+        "psql",
+        r#"
+/bin/cat >/dev/null
+echo '{"database":"lockyard","encoding":"UTF8","ctype":"C.UTF-8","locale":"C.UTF-8","cyrillic_letters":false,"trigrams":7}'
+"#,
+    );
+    let row = report(cli(root, false).output().unwrap(), false);
+    assert_eq!(row["code"], "no_cyrillic_letters");
+    assert_eq!(row["healthy"], false);
+    let out = command(root, false, false).output().unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("encoding=UTF8, LC_CTYPE=C.UTF-8, locale=C.UTF-8"),
+        "{text}"
+    );
+}
+
+#[test]
+fn errors_describe_failed_stage_without_printing_connection_details() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let assert_error = |create, expected: &str| {
+        let out = cli(root, create).output().unwrap();
+        assert!(!out.status.success());
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains("private-diagnostic"));
+    };
+    assert_error(false, "cannot start psql");
+    assert_error(true, "cannot start createdb");
+    stub(
+        root,
+        "createdb",
+        "echo 'permission denied to create database private-diagnostic' >&2; exit 1",
+    );
+    assert_error(true, "creation privilege");
+    stub(root, "createdb", "exit 0");
+    assert_error(true, "database retained");
+    for (code, expected) in [
+        (2, "connection"),
+        (3, "schema privileges"),
+        (1, "psql failed"),
+    ] {
+        stub(
+            root,
+            "psql",
+            &format!("echo private-diagnostic >&2; exit {code}"),
+        );
+        assert_error(false, expected);
+        assert_error(true, "database retained");
+    }
+    stub(root, "psql", "/bin/cat >/dev/null; echo private-diagnostic");
+    assert_error(false, "invalid PostgreSQL diagnostic output");
+    assert_error(true, "verification failed");
+}
+
+#[test]
 fn refuse_duplicate_database_before_touching_extensions() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    stub(root, "createdb", "echo attempted > createdb-called; exit 1");
+    stub(
+        root,
+        "createdb",
+        "echo attempted > createdb-called; echo 'database already exists' >&2; exit 1",
+    );
     stub(root, "psql", "echo attempted > unexpected-psql; exit 1");
     let output = cli(root, true).output().unwrap();
     assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("already exists")
+            || String::from_utf8_lossy(&output.stdout).contains("already exists")
+    );
     assert!(root.join("createdb-called").exists());
     assert!(!root.join("unexpected-psql").exists());
 }
@@ -166,7 +250,8 @@ fn disposable_postgres_creation_locale_relocation_and_duplicate() {
         .unwrap();
     writeln!(
         config,
-        "\nlisten_addresses=''\nport=56431\nunix_socket_directories='{}'\nunix_socket_permissions=0700\nshared_buffers='32MB'",
+        "\nlisten_addresses=''\nport={}\nunix_socket_directories='{}'\nunix_socket_permissions=0700\nshared_buffers='32MB'",
+        port(),
         root.display()
     )
     .unwrap();
@@ -205,7 +290,7 @@ fn disposable_postgres_creation_locale_relocation_and_duplicate() {
                 "-h",
                 root.to_str().unwrap(),
                 "-p",
-                "56431",
+                &port().to_string(),
                 "-U",
                 "tester",
                 "-d",
@@ -239,6 +324,10 @@ fn disposable_postgres_creation_locale_relocation_and_duplicate() {
     let created = report(create(), true);
     assert_eq!(created["created"], true);
     assert_eq!(created["encoding"], "UTF8");
+    assert_eq!(created["provider"], "b");
+    for field in ["locale", "collate", "ctype"] {
+        assert_eq!(created[field], "C.UTF-8", "{field}");
+    }
     assert_eq!(created["cyrillic_letters"], true);
     assert!(created["trigrams"].as_u64().unwrap() > 0);
     sql(

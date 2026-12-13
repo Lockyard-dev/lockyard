@@ -87,6 +87,8 @@ struct State {
     check_reply: Option<Value>,
     catalog: Option<Value>,
     encryption_key_id: Option<String>,
+    // Vary just the preference without changing the shape of presence or claim responses.
+    workspace_pref_off: bool,
     refuse_catalog_put: bool,
     registry_areas: Vec<Value>,
     registry_next_item: u64,
@@ -1024,10 +1026,16 @@ fn route_reply(
                 (200, json!({"id":900,"deleted":true}))
             }
         }
-        ("GET", "/api/v1/workspace/encryption") => (
-            200,
-            json!({"encryption": if state.encryption_key_id.is_some(){"required"}else{"off"}, "key_id": state.encryption_key_id, "workspace_id": "00000000-0000-0000-0000-000000000001"}),
-        ),
+        ("GET", "/api/v1/workspace/encryption") => {
+            let key = state
+                .encryption_key_id
+                .as_ref()
+                .filter(|_| !state.workspace_pref_off);
+            (
+                200,
+                json!({"encryption": if key.is_some(){"required"}else{"off"}, "key_id": key, "workspace_id": "00000000-0000-0000-0000-000000000001"}),
+            )
+        }
         ("POST", "/api/v1/zones/check") => (
             200,
             state.check_reply.clone().unwrap_or_else(
@@ -1687,39 +1695,15 @@ fn required_series_cli(root: &Path, runtime: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-// Exercise the wire contract. The fixture returns independent receipts, not grants
-// of authority; the server's assignment and acceptance tests cover role enforcement.
-#[test]
-fn required_series_cli_and_mcp_share_all_five_typed_operations() {
-    let server = Server::start();
-    let dir = cloud_project(&server);
-    let runtime = tempfile::tempdir().unwrap();
-    let (root, run) = (dir.path(), runtime.path());
-    required_catalog_fixture(&server, root, run);
-    let view = required_series_view();
-    server.state.lock().unwrap().series_reply = Some((200, view.clone()));
-    let read = json_of(&required_series_cli(root, run, &["series", "D-1"]));
-    let mcp = mcp_calls_env(
-        root,
-        run,
-        "full",
-        &[("task_series", json!({"id":"D-1"}))],
-        &SERIES_POLICY,
-    );
-    assert_eq!(mcp[0]["isError"], false, "{mcp:?}");
-    assert_eq!(read, mcp[0]["structuredContent"]);
-    assert_eq!(read["snapshot"], view["snapshot"]);
-    assert_eq!(read["until"], view["until"]);
-    assert_eq!(read["missing"], json!(["glm", "grok"]));
-    assert_eq!(read["sessionClaims"], json!([]));
-    assert_eq!(server.seen("GET", SERIES_ROUTE).len(), 2);
-
-    let operations = [
+fn series_operations(view: &Value) -> [(&'static str, &'static str, Value); 4] {
+    [
         (
             "appointment",
             "appointed",
             json!({
-                "members":[{"task":"D-1","risk":"ordinary","contributors":[]}],
+                "members":[{"task":"D-1","risk":"ordinary","contributors":[
+                    {"token":"00000000-0000-0000-0000-000000000003","session":"bob"}
+                ]}],
                 "lead":{"token":"00000000-0000-0000-0000-000000000002","session":"alice"},
                 "until":"2030-01-01T00:00:00.000Z","decision":"META-0889","revoked":false,
                 "previous":view["appointment"]
@@ -1744,8 +1728,49 @@ fn required_series_cli_and_mcp_share_all_five_typed_operations() {
             "done",
             json!({"snapshot":view["snapshot"],"version":9}),
         ),
-    ];
-    for (index, (action, reason, payload)) in operations.into_iter().enumerate() {
+    ]
+}
+
+// Exercise the wire contract. The fixture returns independent receipts, not grants
+// of authority; the server's assignment and acceptance tests cover role enforcement.
+#[test]
+fn required_series_cli_and_mcp_share_all_five_typed_operations() {
+    check_series_operations(true);
+}
+
+#[test]
+fn required_series_local_policy_still_applies_when_workspace_setting_is_off() {
+    check_series_operations(false);
+}
+
+fn check_series_operations(workspace_required: bool) {
+    let server = Server::start();
+    let dir = cloud_project(&server);
+    let runtime = tempfile::tempdir().unwrap();
+    let (root, run) = (dir.path(), runtime.path());
+    required_catalog_fixture(&server, root, run);
+    if !workspace_required {
+        server.state.lock().unwrap().workspace_pref_off = true;
+    }
+    let view = required_series_view();
+    server.state.lock().unwrap().series_reply = Some((200, view.clone()));
+    let read = json_of(&required_series_cli(root, run, &["series", "D-1"]));
+    let mcp = mcp_calls_env(
+        root,
+        run,
+        "full",
+        &[("task_series", json!({"id":"D-1"}))],
+        &SERIES_POLICY,
+    );
+    assert_eq!(mcp[0]["isError"], false, "{mcp:?}");
+    assert_eq!(read, mcp[0]["structuredContent"]);
+    assert_eq!(read["snapshot"], view["snapshot"]);
+    assert_eq!(read["until"], view["until"]);
+    assert_eq!(read["missing"], json!(["glm", "grok"]));
+    assert_eq!(read["sessionClaims"], json!([]));
+    assert_eq!(server.seen("GET", SERIES_ROUTE).len(), 2);
+
+    for (index, (action, reason, payload)) in series_operations(&view).into_iter().enumerate() {
         let key = format!("01J4QNTXXT9E7QBY3R2N6KX0B{index}");
         let path = run.join("series.json");
         std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
@@ -1790,95 +1815,196 @@ fn required_series_cli_and_mcp_share_all_five_typed_operations() {
     );
 }
 
+fn assert_series_refused(
+    server: &Server,
+    root: &Path,
+    run: &Path,
+    action: &str,
+    payload: &Value,
+    index: usize,
+    reason: &str,
+) {
+    server.state.lock().unwrap().seen.clear();
+    let key = format!("01J4QNTXXT9E7QBY3R2N6KX{index:03}");
+    let path = run.join("reject.json");
+    std::fs::write(&path, serde_json::to_vec(payload).unwrap()).unwrap();
+    let out = required_series_cli(
+        root,
+        run,
+        &[
+            "series-write",
+            "D-1",
+            action,
+            "--payload",
+            path.to_str().unwrap(),
+            "--key",
+            &key,
+        ],
+    );
+    assert!(!out.status.success(), "CLI {action} case {index}");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains(reason), "CLI {action} case {index}: {error}");
+    let answers = mcp_calls_env(
+        root,
+        run,
+        "full",
+        &[(
+            "task_series_write",
+            json!({"id":"D-1","action":action,"key":key,"payload":payload}),
+        )],
+        &SERIES_POLICY,
+    );
+    assert_eq!(answers[0]["isError"], true, "MCP {action} case {index}");
+    assert!(
+        answers[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(reason),
+        "MCP {action} case {index}: {answers:?}"
+    );
+    let state = server.state.lock().unwrap();
+    assert!(
+        !state
+            .seen
+            .iter()
+            .any(|r| r.method != "GET" && r.path.starts_with("/api/v1/registry/")),
+        "{action} case {index}"
+    );
+    assert!(
+        !state
+            .seen
+            .iter()
+            .any(|r| r.body.to_string().contains("private free text"))
+    );
+}
+
 #[test]
 fn required_series_refusals_never_send_payload_or_legacy_transition() {
     let server = Server::start();
     let dir = cloud_project(&server);
     let runtime = tempfile::tempdir().unwrap();
+    let keyless = tempfile::tempdir().unwrap();
     let (root, run) = (dir.path(), runtime.path());
     required_catalog_fixture(&server, root, run);
     let view = required_series_view();
-    let valid = json!({"snapshot":view["snapshot"],"report":"report-1","verdict":"pass","high":0,"criteriaMet":true});
     let mut bad_format = view.clone();
     bad_format["mode"] = json!("unknown");
-    let mut unknown_field = valid.clone();
-    unknown_field["comment"] = json!("private free text");
-    let mut invalid_reference = valid.clone();
-    invalid_reference["report"] = json!("private free text");
-    for (index, (code, reply, payload, policy)) in [
+    let matching = server.state.lock().unwrap().encryption_key_id.clone();
+    let unsupported = json!({"error":{"code":"not_found","message":"not found"}});
+    // Same valid requests as the successful CLI and MCP cases. The local node
+    // still requires its key when the workspace preference is off.
+    for (index, (code, reply, key_id, pref_off, runtime, reason)) in [
         (
             404,
-            json!({"error":{"code":"not_found","message":"not found"}}),
-            valid.clone(),
-            "required",
+            unsupported.clone(),
+            matching.clone(),
+            false,
+            run,
+            "series action unavailable",
         ),
-        (200, bad_format, valid.clone(), "required"),
-        (200, view.clone(), unknown_field, "required"),
-        (200, view.clone(), invalid_reference.clone(), "required"),
-        // Node policy still applies when the legacy workspace preference is off.
-        (200, view.clone(), invalid_reference, "off"),
-        (200, view, valid, "mismatch"),
+        (
+            404,
+            unsupported,
+            matching.clone(),
+            true,
+            run,
+            "series action unavailable",
+        ),
+        (
+            200,
+            bad_format,
+            matching.clone(),
+            false,
+            run,
+            "inconsistent series response",
+        ),
+        (
+            200,
+            view.clone(),
+            Some("wrong-fixture-key".into()),
+            false,
+            run,
+            "key id mismatch",
+        ),
+        (
+            200,
+            view.clone(),
+            matching,
+            true,
+            keyless.path(),
+            "workspace encryption key is unavailable",
+        ),
     ]
     .into_iter()
     .enumerate()
     {
-        let key = format!("01J4QNTXXT9E7QBY3R2N6KX0C{index}");
         {
             let mut state = server.state.lock().unwrap();
             state.series_reply = Some((code, reply));
-            state.seen.clear();
-            if policy == "off" {
-                state.encryption_key_id = None;
-            } else if policy == "mismatch" {
-                state.encryption_key_id = Some("wrong-fixture-key".into());
-            }
+            state.encryption_key_id = key_id;
+            state.workspace_pref_off = pref_off;
         }
         if code == 404 {
             let read = json_of(&required_series_cli(root, run, &["series", "D-1"]));
             assert_eq!(read["reason"], "series_or_task_unavailable");
             assert_eq!(read["canAccept"], false);
         }
-        let path = run.join("reject.json");
-        std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
-        let out = required_series_cli(
-            root,
-            run,
-            &[
-                "series-write",
-                "D-1",
-                "review",
-                "--payload",
-                path.to_str().unwrap(),
-                "--key",
-                &key,
-            ],
-        );
-        assert!(!out.status.success(), "CLI case {index}");
-        let answers = mcp_calls_env(
-            root,
-            run,
-            "full",
-            &[(
-                "task_series_write",
-                json!({"id":"D-1","action":"review","key":key,"payload":payload}),
-            )],
-            &SERIES_POLICY,
-        );
-        assert_eq!(answers[0]["isError"], true, "MCP case {index}");
-        let state = server.state.lock().unwrap();
-        assert!(
-            !state
-                .seen
-                .iter()
-                .any(|r| r.method != "GET" && r.path.starts_with("/api/v1/registry/")),
-            "case {index}"
-        );
-        assert!(
-            !state
-                .seen
-                .iter()
-                .any(|r| r.body.to_string().contains("private free text"))
-        );
+        for (offset, (action, _, payload)) in series_operations(&view).into_iter().enumerate() {
+            assert_series_refused(
+                &server,
+                root,
+                runtime,
+                action,
+                &payload,
+                index * 4 + offset,
+                reason,
+            );
+        }
+    }
+}
+
+#[test]
+fn required_series_invalid_metadata_rejected_even_under_legacy_off() {
+    let server = Server::start();
+    let dir = cloud_project(&server);
+    let runtime = tempfile::tempdir().unwrap();
+    let (root, run) = (dir.path(), runtime.path());
+    required_catalog_fixture(&server, root, run);
+    let view = required_series_view();
+    server.state.lock().unwrap().series_reply = Some((200, view.clone()));
+    let operations = series_operations(&view);
+    let grant = &operations[0].2;
+    let mut unknown = operations[2].2.clone();
+    unknown["comment"] = json!("private free text");
+    let mut invalid = operations[2].2.clone();
+    invalid["report"] = json!("private free text");
+    let mut cases = vec![("review", unknown), ("review", invalid)];
+    for pointer in [
+        "/lead/session",
+        "/lead/token",
+        "/members/0/risk",
+        "/members/0/task",
+        "/members/0/contributors/0/session",
+    ] {
+        let mut payload = grant.clone();
+        *payload.pointer_mut(pointer).unwrap() = json!("private free text");
+        cases.push(("appointment", payload));
+    }
+    for (round, policy) in [true, false].into_iter().enumerate() {
+        if !policy {
+            server.state.lock().unwrap().workspace_pref_off = true;
+        }
+        for (index, (action, payload)) in cases.iter().enumerate() {
+            assert_series_refused(
+                &server,
+                root,
+                run,
+                action,
+                payload,
+                round * cases.len() + index,
+                "invalid public series metadata",
+            );
+        }
     }
 }
 

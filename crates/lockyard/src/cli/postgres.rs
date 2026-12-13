@@ -66,6 +66,7 @@ impl PostgresOptions {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("PGPASSFILE", "/dev/null")
             .env("PGCLIENTENCODING", "UTF8")
+            .env("LC_MESSAGES", "C")
             .env("PGCONNECT_TIMEOUT", "5")
             .env("PGOPTIONS", options)
             .arg("--no-password")
@@ -92,11 +93,30 @@ impl PostgresOptions {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|_| {
+                Error::Invalid("cannot start psql; check PostgreSQL 17+ tools on PATH".into())
+            })?;
         let write = child.stdin.take().unwrap().write_all(PROBE.as_bytes());
         let result = child.wait_with_output()?;
-        if write.is_err() || !result.status.success() {
-            return Err(Error::Invalid("PostgreSQL 17+ read-only probe failed; check local socket, role and pg_trgm schema privileges".into()));
+        if !result.status.success() {
+            // psql documents separate exit codes for connection and ON_ERROR_STOP
+            // failures. Its own diagnostics may contain private connection details.
+            let reason = match result.status.code() {
+                Some(2) => {
+                    "PostgreSQL connection failed; check local socket, port, database and role"
+                }
+                Some(3) => {
+                    "read-only probe rejected; check PostgreSQL 17+ and pg_trgm schema privileges"
+                }
+                _ => "psql failed during the read-only PostgreSQL probe",
+            };
+            return Err(Error::Invalid(reason.into()));
+        }
+        if write.is_err() {
+            return Err(Error::Invalid(
+                "cannot send the read-only probe to psql".into(),
+            ));
         }
         let mut report: Value = serde_json::from_slice(&result.stdout)
             .map_err(|_| Error::Invalid("invalid PostgreSQL diagnostic output".into()))?;
@@ -123,6 +143,11 @@ impl PostgresOptions {
                 "no_cyrillic_trigrams",
                 "show_trgm('решение') is empty; the database locale does not index Cyrillic",
             )
+        } else if report["cyrillic_letters"] == false {
+            (
+                "no_cyrillic_letters",
+                "database locale does not recognize Cyrillic letters",
+            )
         } else {
             ("ok", "pg_trgm indexes Cyrillic")
         };
@@ -135,9 +160,9 @@ impl PostgresOptions {
             format!(
                 "PostgreSQL {}: {message} (encoding={}, LC_CTYPE={}, locale={}, Cyrillic letters={}, trigrams={})",
                 self.postgres_database,
-                report["encoding"],
-                report["ctype"],
-                report["locale"],
+                report["encoding"].as_str().unwrap_or("unknown"),
+                report["ctype"].as_str().unwrap_or("unknown"),
+                report["locale"].as_str().unwrap_or("default"),
                 report["cyrillic_letters"],
                 report["trigrams"]
             ),
@@ -155,7 +180,7 @@ impl PostgresOptions {
     pub(super) fn create(&self, socket: &Path) -> Result<Output> {
         // PostgreSQL's built-in C.UTF-8 is Unicode-aware without relying on installed OS locales.
         // CREATE DATABASE is the exclusive creation gate; never attach to a pre-existing database.
-        let status = self
+        let result = self
             .client("createdb", socket, false)?
             .args([
                 "--maintenance-db=postgres",
@@ -167,9 +192,25 @@ impl PostgresOptions {
                 &self.postgres_database,
             ])
             .stdout(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err(Error::Invalid("createdb failed; check for an existing database, PostgreSQL 17+, local socket and creation privileges".into()));
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|_| {
+                Error::Invalid("cannot start createdb; check PostgreSQL 17+ tools on PATH".into())
+            })?;
+        if !result.status.success() {
+            // createdb returns the same status for different errors. Only ever
+            // expose fixed hints, with a generic fallback for unknown messages.
+            let detail = String::from_utf8_lossy(&result.stderr);
+            let reason = if detail.contains("already exists") {
+                "createdb failed; database already exists"
+            } else if detail.contains("permission denied to create database") {
+                "createdb failed; check database creation privilege"
+            } else if detail.contains("connection to server") {
+                "createdb connection failed; check local socket, port and role"
+            } else {
+                "createdb failed; check database name, PostgreSQL 17+, local socket and creation privileges"
+            };
+            return Err(Error::Invalid(reason.into()));
         }
         let installed = self
             .client("psql", socket, false)?

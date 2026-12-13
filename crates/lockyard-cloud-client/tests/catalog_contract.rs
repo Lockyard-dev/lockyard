@@ -3,21 +3,30 @@ use serde_json::{Value, json};
 const MANIFEST: &str = include_str!("../content-fields.json");
 const OPENAPI: &str = include_str!("fixtures/openapi.json");
 
+fn assert_public_only(policy: &Value, schema: &str, property: &str) {
+    for (group, expected) in [("clear", 1), ("fields", 0), ("selectors", 0)] {
+        let count = policy[group]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["schema"] == schema && row["property"] == property)
+            .count();
+        assert_eq!(count, expected, "{group}: {schema}.{property}");
+    }
+    let row = json!({"schema":schema, "property":property});
+    assert!(policy["clear"].as_array().unwrap().contains(&row), "{row}");
+}
+
 #[test]
 fn registry_commit_warnings_keep_their_public_classification() {
     let policy: Value = serde_json::from_str(MANIFEST).unwrap();
     let api: Value = serde_json::from_str(OPENAPI).unwrap();
     let warnings = &api["components"]["schemas"]["RegistryItemDto"]["properties"]["warnings"];
+    let types = warnings["type"].as_array().unwrap();
+    assert_eq!(types.len(), 2);
+    assert!(types.contains(&json!("null")) && types.contains(&json!("array")));
     assert_eq!(warnings["items"]["type"], "string");
-    for (group, expected) in [("clear", 1), ("fields", 0)] {
-        let count = policy[group]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|row| row["schema"] == "RegistryItemDto" && row["property"] == "warnings")
-            .count();
-        assert_eq!(count, expected, "{group}");
-    }
+    assert_public_only(&policy, "RegistryItemDto", "warnings");
 }
 
 #[test]
@@ -25,18 +34,12 @@ fn series_control_plane_has_explicit_classification_and_typed_routes() {
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     let api: Value = serde_json::from_str(OPENAPI).unwrap();
     let schemas = api["components"]["schemas"].as_object().unwrap();
-    let clear = manifest["clear"].as_array().unwrap();
     for (name, schema) in schemas
         .iter()
         .filter(|(name, _)| name.starts_with("Series"))
     {
         for prop in schema["properties"].as_object().unwrap().keys() {
-            let row = json!({"schema":name, "property":prop});
-            assert_eq!(
-                clear.iter().filter(|entry| **entry == row).count(),
-                1,
-                "{name}.{prop}"
-            );
+            assert_public_only(&manifest, name, prop);
         }
     }
     let root = "/api/v1/registry/items/{id}/series";
