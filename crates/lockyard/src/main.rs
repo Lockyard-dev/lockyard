@@ -167,8 +167,34 @@ fn env_agent_from(mut lookup: impl FnMut(&str) -> Option<String>) -> Option<Stri
         .find_map(|name| lookup(name).filter(|value| !value.is_empty()))
 }
 
+// CLI and MCP reads only. Never infer an HTTP status from the diagnostic,
+// which can include a fragment of a malformed response body.
+fn series_read_error(mut error: Error) -> Error {
+    if let Error::Cloud {
+        code,
+        status,
+        details,
+        message,
+    } = &mut error
+    {
+        *message = match status {
+            Some(http) => {
+                format!("Series read failed (HTTP {http}). Acceptance authority is unknown.")
+            }
+            None if code == "protocol_response_invalid" => {
+                "Invalid series response. Acceptance authority is unknown. \
+                Check whether the server supports series and matches the client protocol."
+                    .into()
+            }
+            None => return error,
+        };
+        *details = Value::Null;
+    }
+    error
+}
+
 fn series_snapshot(store: &dyn Backend, agent: &str, id: &str) -> Result<Value> {
-    let mut state = store.registry_series(id)?;
+    let mut state = store.registry_series(id).map_err(series_read_error)?;
     let query = ClaimQuery {
         session: Some(agent.to_string()),
         path: None,

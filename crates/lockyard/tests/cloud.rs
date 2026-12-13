@@ -1815,6 +1815,97 @@ fn check_series_operations(workspace_required: bool) {
     );
 }
 
+#[test]
+fn series_reads_distinguish_invalid_protocol_from_known_http_errors() {
+    let server = Server::start();
+    let dir = cloud_project(&server);
+    let runtime = tempfile::tempdir().unwrap();
+    let (root, run) = (dir.path(), runtime.path());
+    let invalid = "protocol_response_invalid";
+    for (status, reply, code, expected_status) in [
+        (404, json!({}), invalid, None),
+        (403, json!({}), invalid, None),
+        (500, json!({}), invalid, None),
+        (503, json!({}), invalid, None),
+        (404, json!({"error":"private diagnostic"}), invalid, None),
+        (
+            403,
+            json!({"error":{"code":"forbidden","message":"private diagnostic"}}),
+            "forbidden",
+            Some(403),
+        ),
+        (
+            500,
+            json!({"code":"internal_error","status":500,"detail":"private diagnostic",
+            "details":{"role":"lead","canAccept":true}}),
+            "internal_error",
+            Some(500),
+        ),
+    ] {
+        server.state.lock().unwrap().series_reply = Some((status, reply));
+        for args in [
+            ["--json", "task", "series", "D-1"],
+            ["--json", "status", "--series", "D-1"],
+        ] {
+            let out = cli(root, run, &args);
+            assert!(
+                !out.status.success() && out.stdout.is_empty(),
+                "{args:?} {status}"
+            );
+            let result: Value = serde_json::from_slice(&out.stderr).unwrap();
+            let error = &result["error"];
+            assert_eq!(error["code"], code);
+            assert_eq!(error.get("status"), Some(&json!(expected_status)));
+            assert_eq!(error["details"], Value::Null);
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("authority is unknown"), "{message}");
+            if expected_status.is_none() {
+                assert!(message.contains("server supports series"), "{message}");
+                assert!(!message.contains("404") && !message.contains("403"));
+            } else {
+                assert!(message.contains(&format!("HTTP {status}")));
+            }
+            assert!(!result.to_string().contains("private diagnostic"));
+            assert!(!result.to_string().contains("canAccept"));
+        }
+        let answers = mcp_calls(root, run, "full", &[("task_series", json!({"id":"D-1"}))]);
+        assert_eq!(answers[0]["isError"], true);
+        assert_eq!(
+            answers[0]["structuredContent"],
+            json!({"code":code,"status":expected_status,"details":null})
+        );
+        assert!(!answers[0].to_string().contains("private diagnostic"));
+    }
+
+    server.state.lock().unwrap().series_reply = Some((
+        200,
+        json!({"role":"lead","canAccept":true,"message":"private diagnostic"}),
+    ));
+    let malformed = cli(root, run, &["--json", "task", "series", "D-1"]);
+    assert!(!malformed.status.success() && malformed.stdout.is_empty());
+    let message = String::from_utf8(malformed.stderr).unwrap();
+    assert!(message.contains("inconsistent series response"));
+    assert!(!message.contains("private diagnostic") && !message.contains("canAccept"));
+
+    // A decoded not_found retains its existing non-authoritative view.
+    server.state.lock().unwrap().series_reply = Some((404, json!({"error":{"code":"not_found"}})));
+    let view = json_of(&cli(root, run, &["--json", "task", "series", "D-1"]));
+    assert_eq!(view["reason"], "series_or_task_unavailable");
+    assert_eq!(view["role"], "ordinary");
+    assert_eq!(view["canAccept"], false);
+    assert!(!server.seen("GET", SERIES_ROUTE).is_empty());
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .seen
+            .iter()
+            .filter(|r| r.path.starts_with("/api/v1/registry/"))
+            .all(|r| r.method == "GET" && r.path == SERIES_ROUTE)
+    );
+}
+
 fn assert_series_refused(
     server: &Server,
     root: &Path,
@@ -1898,6 +1989,14 @@ fn required_series_refusals_never_send_payload_or_legacy_transition() {
     for (index, (code, reply, key_id, pref_off, runtime, reason)) in [
         (
             404,
+            json!({}),
+            matching.clone(),
+            false,
+            run,
+            "modern error response omits its stable code",
+        ),
+        (
+            404,
             unsupported.clone(),
             matching.clone(),
             false,
@@ -1948,13 +2047,14 @@ fn required_series_refusals_never_send_payload_or_legacy_transition() {
     .into_iter()
     .enumerate()
     {
+        let known_missing = code == 404 && reply["error"]["code"] == "not_found";
         {
             let mut state = server.state.lock().unwrap();
             state.series_reply = Some((code, reply));
             state.encryption_key_id = key_id;
             state.workspace_pref_off = pref_off;
         }
-        if code == 404 {
+        if known_missing {
             let read = json_of(&required_series_cli(root, run, &["series", "D-1"]));
             assert_eq!(read["reason"], "series_or_task_unavailable");
             assert_eq!(read["canAccept"], false);

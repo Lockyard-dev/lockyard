@@ -330,6 +330,9 @@ pub(super) enum MsgCommand {
 #[allow(clippy::large_enum_variant)]
 pub(super) enum TaskCommand {
     /// Inspect the authenticated actor's series, current proofs and missing reviewers.
+    ///
+    /// An incompatible response leaves acceptance authority unknown. Verify
+    /// that the server supports series before relying on review evidence.
     Series {
         #[arg(value_parser=task_key)]
         id: String,
