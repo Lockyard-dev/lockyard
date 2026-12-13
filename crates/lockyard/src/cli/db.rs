@@ -4,6 +4,10 @@ use super::*;
 
 pub(super) fn run_db(command: DbCommand, cwd: &Path) -> Result<Output> {
     match command {
+        DbCommand::CreatePostgres {
+            postgres_socket,
+            postgres,
+        } => postgres.create(&postgres_socket),
         DbCommand::Backup { path } => {
             let destination = if path.is_absolute() {
                 path

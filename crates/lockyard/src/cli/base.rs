@@ -81,6 +81,11 @@ pub(super) enum Command {
     /// Check project readiness; optional client or smoke diagnostics are read-only.
     /// Explain CLI and MCP Claude-key selection without credential values.
     Doctor {
+        /// Check Cyrillic pg_trgm support through this local PostgreSQL socket directory, read-only.
+        #[arg(long, conflicts_with_all = ["node_config", "client", "smoke", "repair_pending", "forget_unknown", "confirm"])]
+        postgres_socket: Option<PathBuf>,
+        #[command(flatten)]
+        postgres: cli_postgres::PostgresOptions,
         /// Reconcile retained writes using their original keys and safe state reads.
         #[arg(long, conflicts_with_all = ["node_config", "client", "smoke", "forget_unknown"])]
         repair_pending: bool,
@@ -145,6 +150,15 @@ pub(super) enum Command {
 
 #[derive(Subcommand)]
 pub(super) enum DbCommand {
+    /// Provision a NEW local PostgreSQL 17+ database with UTF8 and pg_trgm.
+    /// Requires createdb and psql in PATH. Never replaces an existing database.
+    CreatePostgres {
+        /// Absolute local Unix socket directory. No TCP or credential prompts.
+        #[arg(long)]
+        postgres_socket: PathBuf,
+        #[command(flatten)]
+        postgres: cli_postgres::PostgresOptions,
+    },
     /// Create a private, standalone snapshot without replacing an existing path.
     Backup {
         /// Destination file, relative to the current working directory unless absolute.

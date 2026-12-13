@@ -100,6 +100,8 @@ use cli_agent::*;
 #[path = "cli/db.rs"]
 mod cli_db;
 use cli_db::*;
+#[path = "cli/postgres.rs"]
+mod cli_postgres;
 
 /// Accepts `12`, `T-12`, `D-12`, `Z-12`, `M-12`, `W-12` and `Q-12`.
 fn parse_id(text: &str) -> std::result::Result<i64, String> {
@@ -487,6 +489,8 @@ fn run(cli: Cli, cwd: &Path) -> Result<Output> {
         Command::Monitor(args) => run_monitor(args, agent.as_ref(), cwd, json),
         Command::Setup(args) => run_setup(args, cwd),
         Command::Doctor {
+            postgres_socket,
+            postgres,
             repair_pending,
             forget_unknown,
             confirm,
@@ -494,6 +498,9 @@ fn run(cli: Cli, cwd: &Path) -> Result<Output> {
             smoke,
             node_config,
         } => {
+            if let Some(socket) = postgres_socket {
+                return postgres.doctor(&socket);
+            }
             if repair_pending || forget_unknown.is_some() {
                 if forget_unknown.is_some() && !confirm {
                     return Err(Error::Invalid("repeat `lockyard doctor --forget-unknown <id|--all>` with --confirm to archive the selected operations in the pending journal".into()));
@@ -787,9 +794,17 @@ fn main() -> ExitCode {
     let is_zone_wait = matches!(&cli.command, Command::Zone(ZoneCommand::WaitFree { .. }));
     let is_hook = matches!(&cli.command, Command::Hook(_));
     let is_service = matches!(&cli.command, Command::Agent(args) if args.command.is_none());
+    let is_postgres = matches!(
+        &cli.command,
+        Command::Doctor {
+            postgres_socket: Some(_),
+            ..
+        } | Command::Db(DbCommand::CreatePostgres { .. })
+    );
     let session = cli.agent.clone().or_else(env_agent);
     let result = current_dir().and_then(|cwd| run(cli, &cwd));
     if !is_service
+        && !is_postgres
         && let (Ok(cwd), Some(session)) = (current_dir(), session)
         && let Some(warning) = open::session_key_warning(&cwd, &session)
     {
