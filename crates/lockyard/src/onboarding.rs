@@ -566,6 +566,21 @@ fn plan(
             "configuration must be a JSON object; preserving it",
         ));
     }
+    // Inspect the original array before a receipt can remove an exact match
+    // and hide duplicate registrations. Removal still respects the receipt.
+    if action != SetupAction::Remove
+        && spec.path.ends_with(".codex/hooks.json")
+        && value
+            .pointer("/hooks/PreToolUse")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                merge::codex_registration(entries) == merge::CodexRegistration::Ambiguous
+            })
+    {
+        return Err(invalid(
+            "customized or duplicate Lockyard hook; preserving configuration",
+        ));
+    }
     let present = spec.entries.iter().all(|item| contains(&value, item));
     if action == SetupAction::Check {
         return Ok(Planned {
@@ -1203,6 +1218,41 @@ use std::fs::OpenOptions;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_patch_ambiguous_registrations_fail_check_and_apply_without_rewriting_hooks() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = project.path().join(".codex/hooks.json");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let setup = |action| setup_at(project.path(), "codex", action, home.path()).unwrap();
+        let managed = merge::codex_hook();
+        let mut custom = managed.clone();
+        custom["hooks"][0]["timeout"] = json!(9);
+        for entries in [json!([managed, custom]), json!([managed, managed])] {
+            let original = json!({"hooks":{"PreToolUse":entries}}).to_string();
+            fs::write(&path, &original).unwrap();
+            assert_eq!(
+                codex_patch_check(&setup(SetupAction::Check))["registered"],
+                false
+            );
+            assert_eq!(setup(SetupAction::Preview)["ok"], false);
+            assert_eq!(setup(SetupAction::Apply)["ok"], false);
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert!(!sidecar(&path).exists());
+        }
+        fs::write(&path, "{}").unwrap();
+        assert_eq!(setup(SetupAction::Apply)["ok"], true);
+        let original = json!({"hooks":{"PreToolUse":[managed,custom]}}).to_string();
+        fs::write(&path, &original).unwrap();
+        assert_eq!(setup(SetupAction::Apply)["ok"], false);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(setup(SetupAction::Remove)["ok"], true);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+            json!({"hooks":{"PreToolUse":[custom]}})
+        );
+    }
 
     #[test]
     fn codex_patch_project_registration_is_repeatable_and_removes_only_its_own_entry() {

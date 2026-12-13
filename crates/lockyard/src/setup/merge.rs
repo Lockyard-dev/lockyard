@@ -144,12 +144,40 @@ pub fn codex_hook() -> Value {
     json!({"matcher":"^apply_patch$", "hooks":[{"type":"command","command":CODEX_HOOK_COMMAND,"timeout":5}]})
 }
 
+#[derive(PartialEq)]
+pub(crate) enum CodexRegistration {
+    Missing,
+    Managed,
+    Ambiguous,
+}
+
+pub(crate) fn codex_registration(entries: &[Value]) -> CodexRegistration {
+    let mut matching = entries.iter().filter(|entry| {
+        entry["hooks"].as_array().is_some_and(|hooks| {
+            hooks.iter().any(|hook| {
+                hook["command"].as_str().is_some_and(|command| {
+                    command
+                        .split_ascii_whitespace()
+                        .eq(CODEX_HOOK_COMMAND.split_ascii_whitespace())
+                })
+            })
+        })
+    });
+    match matching.next() {
+        None => CodexRegistration::Missing,
+        Some(entry) if entry == &codex_hook() && matching.next().is_none() => {
+            CodexRegistration::Managed
+        }
+        Some(_) => CodexRegistration::Ambiguous,
+    }
+}
+
 pub fn codex_hooks_present(current: &str) -> bool {
     serde_json::from_str::<Value>(current).is_ok_and(|value| {
         value
             .pointer("/hooks/PreToolUse")
             .and_then(Value::as_array)
-            .is_some_and(|entries| entries.contains(&codex_hook()))
+            .is_some_and(|entries| codex_registration(entries) == CodexRegistration::Managed)
     })
 }
 
@@ -170,23 +198,26 @@ pub fn codex_hooks_set(path: &str, current: Option<&str>) -> Result<String> {
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .ok_or_else(invalid)?;
-    if entries.contains(&codex_hook()) {
-        return Ok(current.unwrap_or_default().to_string());
+    match codex_registration(entries) {
+        CodexRegistration::Managed => return Ok(current.unwrap_or_default().to_string()),
+        CodexRegistration::Missing => entries.push(codex_hook()),
+        CodexRegistration::Ambiguous => {
+            return Err(Error::Invalid(format!(
+                "customized or duplicate Lockyard hook in {path}; preserving it"
+            )));
+        }
     }
-    if entries
-        .iter()
-        .any(|entry| hook_runs(entry, CODEX_HOOK_COMMAND))
-    {
-        return Err(Error::Invalid(format!(
-            "customized Lockyard hook in {path}; preserving it"
-        )));
-    }
-    entries.push(codex_hook());
     render(&map)
 }
 
 pub fn codex_hooks_remove(path: &str, current: &str) -> Result<Option<String>> {
-    if !codex_hooks_present(current) {
+    // Removal owns only exact entries, even when doctor reports ambiguity.
+    if !serde_json::from_str::<Value>(current).is_ok_and(|value| {
+        value
+            .pointer("/hooks/PreToolUse")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| entries.contains(&codex_hook()))
+    }) {
         return Ok(Some(current.to_owned()));
     }
     let mut map = parse_object(path, current)?;
@@ -551,6 +582,40 @@ pub fn toml_table_present(current: &str, header: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_patch_registration_rejects_duplicate_and_custom_commands_in_either_order() {
+        let path = "hooks.json";
+        let managed = codex_hook();
+        let mut custom = managed.clone();
+        custom["matcher"] = json!(".*");
+        let mut spaced = managed.clone();
+        spaced["hooks"][0]["command"] = json!(" lockyard  hook codex ");
+        let foreign = json!({"matcher":"Bash","hooks":[{"type":"command","command":"mine"}]});
+        for entries in [
+            json!([custom]),
+            json!([custom, managed]),
+            json!([managed, custom]),
+            json!([managed, managed]),
+            json!([managed, spaced]),
+        ] {
+            let mut doc = json!({"hooks":{"PreToolUse":entries}});
+            let hooks = doc["hooks"]["PreToolUse"].as_array_mut().unwrap();
+            hooks.push(foreign.clone());
+            let original = doc.to_string();
+            assert!(!codex_hooks_present(&original));
+            assert!(codex_hooks_set(path, Some(&original)).is_err());
+            let remaining = codex_hooks_remove(path, &original).unwrap().unwrap();
+            doc["hooks"]["PreToolUse"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|entry| entry != &managed);
+            assert_eq!(serde_json::from_str::<Value>(&remaining).unwrap(), doc);
+        }
+        let single = json!({"hooks":{"PreToolUse":[foreign, managed]}}).to_string();
+        assert!(codex_hooks_present(&single));
+        assert_eq!(codex_hooks_set(path, Some(&single)).unwrap(), single);
+    }
 
     #[test]
     fn an_mcp_entry_joins_other_servers_and_keeps_other_keys() {

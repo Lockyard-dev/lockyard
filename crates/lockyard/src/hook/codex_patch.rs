@@ -2,6 +2,9 @@
 
 //! A Codex patch can write several paths. The ordinary edit check only rules out
 //! a conflict. Here every target must also belong to the calling session.
+//! This is a PreToolUse snapshot. Neither filesystem names nor claim leases
+//! can be locked across the handoff to Codex. A release or a path replacement
+//! after its last observation requires enforcement by the writer itself.
 
 use super::{Backend, Config, Mode, Path, Result, Store, Value, Write, ZonePath, emit, json};
 use lockyard_cloud_client::{
@@ -45,7 +48,7 @@ pub(super) fn guard(
     };
     if override_agent.is_some_and(|name| name != session) {
         return deny(
-            "Lockyard session mismatch. Claim paths using this Codex session_id.",
+            "Lockyard session mismatch. Check LOCKYARD_AGENT or --agent and claim paths using this Codex session_id.",
             out,
         );
     }
@@ -59,7 +62,7 @@ pub(super) fn guard(
     let Some(root) = lockyard_core::paths::find_root(cwd) else {
         return deny("Lockyard cannot find this project for apply_patch.", out);
     };
-    let Some(paths) = event
+    let Some(targets) = event
         .pointer("/tool_input/command")
         .and_then(Value::as_str)
         .filter(|_| event["hook_event_name"] == "PreToolUse")
@@ -67,8 +70,8 @@ pub(super) fn guard(
         .and_then(|names| {
             names
                 .into_iter()
-                .map(|name| resolve(&root, cwd, name))
-                .collect::<Option<BTreeSet<_>>>()
+                .map(|name| Some((name, resolve(&root, cwd, name)?)))
+                .collect::<Option<Vec<_>>>()
         })
     else {
         return deny(
@@ -76,16 +79,18 @@ pub(super) fn guard(
             out,
         );
     };
-    // Do not forward backend errors (which may include private workspace details) to Codex.
-    match authorized(&root, session, &paths, now, started) {
-        Ok(true) => {
-            for path in paths {
-                let _ = lockyard_core::outside::announce(&root, session, &path, now);
-            }
-            Ok(())
+    let paths: BTreeSet<String> = targets.iter().map(|(_, path)| path.clone()).collect();
+    let finalize = || {
+        for path in &paths {
+            let _ = lockyard_core::outside::announce(&root, session, path, now);
         }
+        unchanged(&root, cwd, &targets)
+    };
+    // Do not forward backend errors (which may include private workspace details) to Codex.
+    match authorized(&root, session, &paths, now, started, finalize) {
+        Ok(true) => Ok(()),
         Ok(false) => deny(
-            "Lockyard requires a current exclusive claim for every apply_patch path, including both ends of a move. Check this session's claims.",
+            "Lockyard requires stable paths and a current exclusive claim for every apply_patch path, including both ends of a move. Check symlinks and this session's claims.",
             out,
         ),
         Err(_) => deny(
@@ -95,12 +100,21 @@ pub(super) fn guard(
     }
 }
 
+// Compare each original name separately, including aliases and both ends of a move.
+fn unchanged(root: &Path, cwd: &Path, targets: &[(&str, String)]) -> bool {
+    lockyard_core::paths::find_root(cwd).as_deref() == Some(root)
+        && targets
+            .iter()
+            .all(|(name, path)| resolve(root, cwd, name).as_ref() == Some(path))
+}
+
 fn authorized(
     root: &Path,
     session: &str,
     paths: &BTreeSet<String>,
     now: i64,
     started: Instant,
+    finalize: impl FnOnce() -> bool,
 ) -> Result<bool> {
     let config = Config::load(root)?;
     let backend: Box<dyn Backend> = if config.mode == Mode::Local {
@@ -120,7 +134,15 @@ fn authorized(
         )?;
         Box::new(CloudBackend::new(PatchTransport(transport), session))
     };
-    verify(backend.as_ref(), config.mode, session, paths, now, started)
+    let clock = || now.saturating_add(started.elapsed().as_millis() as i64);
+    verify(
+        backend.as_ref(),
+        config.mode,
+        session,
+        paths,
+        clock,
+        finalize,
+    )
 }
 
 // The general CLI tolerates legacy claim responses without a mode and lets
@@ -156,10 +178,9 @@ fn verify(
     mode: Mode,
     session: &str,
     paths: &BTreeSet<String>,
-    now: i64,
-    started: Instant,
+    clock: impl Fn() -> i64,
+    finalize: impl FnOnce() -> bool,
 ) -> Result<bool> {
-    let clock = || now.saturating_add(started.elapsed().as_millis() as i64);
     if paths.is_empty() {
         return Ok(false);
     }
@@ -171,14 +192,13 @@ fn verify(
             return Ok(false);
         }
     }
-    let claims = backend.claims(
-        &ClaimQuery {
-            session: Some(session.into()),
-            path: None,
-        },
-        clock(),
-    )?;
+    let query = ClaimQuery {
+        session: Some(session.into()),
+        path: None,
+    };
+    let claims = backend.claims(&query, clock())?;
     let mut groups: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    let mut local = Vec::new();
     let mut expires = i64::MAX;
     for path in paths {
         let zone = ZonePath::stored(path.clone());
@@ -197,12 +217,32 @@ fn verify(
                 return Ok(false);
             }
             groups.entry(claim.fence).or_default().push(path.clone());
+        } else {
+            local.push((zone, claim.id));
         }
         expires = expires.min(until);
     }
     for (fence, paths) in groups {
         if !confirmed(backend, session, &paths, Some(fence), clock())? {
             return Ok(false);
+        }
+    }
+    if clock() >= expires || !finalize() {
+        return Ok(false);
+    }
+    if mode == Mode::Local {
+        // SQLite has no fence check. Re-read after journal and filesystem I/O.
+        // A replacement lease (even under the same session) needs a fresh request.
+        let current = backend.claims(&query, clock())?;
+        for (zone, id) in local {
+            let Some(until) = current
+                .iter()
+                .find(|claim| claim.id == id)
+                .and_then(|claim| expiry(claim, session, &zone))
+            else {
+                return Ok(false);
+            };
+            expires = expires.min(until);
         }
     }
     Ok(clock() < expires)

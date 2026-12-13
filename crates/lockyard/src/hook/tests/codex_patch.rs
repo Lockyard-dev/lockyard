@@ -71,6 +71,114 @@ fn all_operations_require_own_exclusive_coverage_of_every_path() {
 }
 
 #[test]
+fn mismatched_owner_and_malformed_tool_names_do_not_use_another_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::init(dir.path()).unwrap();
+    store
+        .claim("inherited", &[ZonePath::stored("owned".into())], "", 5, 1)
+        .unwrap();
+    let mut input = event(&store, "*** Add File: owned/doc\n+x");
+    assert!(denied(&input, Some("inherited"), 2));
+    for name in [" apply_patch", "apply_patch\n", "Apply_Patch"] {
+        input["tool_name"] = json!(name);
+        assert!(denied(&input, None, 2), "{name}");
+    }
+    input["tool_name"] = json!("Read");
+    input["tool_input"] = json!({"file_path":"owned/doc"});
+    assert!(!denied(&input, None, 2));
+}
+
+#[test]
+fn local_rechecks_original_lease_and_deadline_after_journal_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::init(dir.path()).unwrap();
+    let root = Store::open(store.root()).unwrap();
+    let zone = ZonePath::stored("owned".into());
+    let lease = store
+        .claim("me", std::slice::from_ref(&zone), "", 5, 1)
+        .unwrap();
+    let paths = BTreeSet::from(["owned/doc".to_owned()]);
+    let now = std::cell::Cell::new(2);
+    assert!(
+        !verify(
+            &root,
+            Mode::Local,
+            "me",
+            &paths,
+            || now.get(),
+            || {
+                now.set(lease.expires_at);
+                true
+            }
+        )
+        .unwrap()
+    );
+    assert_eq!(now.get(), lease.expires_at);
+    for replace in [true, false] {
+        assert!(
+            !verify(
+                &root,
+                Mode::Local,
+                "me",
+                &paths,
+                || 2,
+                || {
+                    assert_eq!(store.release("me", None, 2).unwrap(), 1);
+                    if replace {
+                        store
+                            .claim("me", std::slice::from_ref(&zone), "", 5, 2)
+                            .unwrap();
+                    }
+                    true
+                }
+            )
+            .unwrap()
+        );
+    }
+    assert!(store.claims(2).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_link_target_or_new_link_during_verification_is_denied() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::init(dir.path()).unwrap();
+    store
+        .claim("me", &[ZonePath::stored(".".into())], "", 5, 1)
+        .unwrap();
+    let root = store.root();
+    let cwd = root.join("current");
+    std::fs::create_dir(root.join("first")).unwrap();
+    std::fs::create_dir(root.join("second")).unwrap();
+    symlink("first", &cwd).unwrap();
+    let name = "nested/doc";
+    let targets = [(name, resolve(root, &cwd, name).unwrap())];
+    let paths = BTreeSet::from([targets[0].1.clone()]);
+    assert!(unchanged(root, &cwd, &targets));
+    assert!(
+        !verify(
+            &store,
+            Mode::Local,
+            "me",
+            &paths,
+            || 2,
+            || {
+                std::fs::remove_file(&cwd).unwrap();
+                symlink("second", &cwd).unwrap();
+                unchanged(root, &cwd, &targets)
+            }
+        )
+        .unwrap()
+    );
+    assert!(!unchanged(root, &cwd, &targets));
+    let cwd = root.join("first");
+    assert!(unchanged(root, &cwd, &targets));
+    symlink("../second", cwd.join("nested")).unwrap();
+    assert!(!unchanged(root, &cwd, &targets));
+}
+
+#[test]
 fn rejects_ambiguous_paths_broken_hunks_and_missing_backend() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::init(dir.path()).unwrap();
@@ -181,7 +289,7 @@ fn cloud_requires_current_server_fence_and_exact_answers() {
     let paths = BTreeSet::from(["src/new".to_string()]);
     let verify_reply = |mode, reply| {
         let backend = CloudBackend::new(PatchTransport(Fixture { mode, reply }), "me");
-        verify(&backend, Mode::Cloud, "me", &paths, 1, Instant::now())
+        verify(&backend, Mode::Cloud, "me", &paths, || 1, || true)
     };
     let own = json!([{"path":"src/new","mode":"exclusive","status":"own"}]);
     assert!(verify_reply(json!("exclusive"), Some(own.clone())).unwrap());

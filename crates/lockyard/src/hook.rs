@@ -239,12 +239,18 @@ pub fn run(
         let Some(moment) = event["hook_event_name"].as_str() else {
             return codex_patch::unreadable(out);
         };
-        if moment == "PreToolUse"
-            && event["tool_name"]
-                .as_str()
-                .is_none_or(|s| s.trim().is_empty())
-        {
-            return codex_patch::unreadable(out);
+        if moment == "PreToolUse" {
+            let Some(name) = event["tool_name"].as_str() else {
+                return codex_patch::unreadable(out);
+            };
+            // The managed matcher is exact. Reject malformed spellings if a
+            // broader registration delivers them, without treating them as aliases.
+            if name.is_empty()
+                || name.trim() != name
+                || (name != "apply_patch" && name.eq_ignore_ascii_case("apply_patch"))
+            {
+                return codex_patch::unreadable(out);
+            }
         }
         if event["tool_name"] == "apply_patch" && moment != "PostToolUse" {
             return codex_patch::guard(&event, agent_override.as_deref(), now, out);
