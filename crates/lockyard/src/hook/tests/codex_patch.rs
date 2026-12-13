@@ -74,6 +74,38 @@ fn all_operations_require_own_exclusive_coverage_of_every_path() {
 }
 
 #[test]
+fn unsupported_heredoc_forms_are_denied_even_for_owned_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::init(dir.path()).unwrap();
+    store
+        .claim("me", &[ZonePath::stored("owned".into())], "", 5, 1)
+        .unwrap();
+    let mut input = event(&store, "*** Add File: owned/doc\n+x");
+    let patch = input["tool_input"]["command"]
+        .as_str()
+        .unwrap()
+        .trim_end()
+        .to_owned();
+    for (start, end) in [
+        ("<<-EOF\n", "\nEOF"),
+        ("<< EOF\n", "\nEOF"),
+        ("<<\tEOF\n", "\nEOF"),
+        ("<<EOF \n", "\nEOF"),
+        ("<<EOF\t\n", "\nEOF"),
+        ("", "\nEOF"),
+        ("<<EOF\n", ""),
+        ("<<EOF\n", "EOF"),
+        ("<<EOF\n", "\nEND"),
+        ("<<EOF\n", "\n EOF"),
+        ("<<EOF\n", "\n\tEOF"),
+        ("<<EOF\n", "\nEOF\nextra"),
+    ] {
+        input["tool_input"]["command"] = json!(format!("{start}{patch}{end}"));
+        assert!(denied(&input, None, 2), "start={start:?}, end={end:?}");
+    }
+}
+
+#[test]
 fn mismatched_owner_and_malformed_tool_names_do_not_use_another_route() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::init(dir.path()).unwrap();

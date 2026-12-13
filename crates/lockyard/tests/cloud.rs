@@ -1827,7 +1827,19 @@ fn series_reads_distinguish_invalid_protocol_from_known_http_errors() {
         (403, json!({}), invalid, None),
         (500, json!({}), invalid, None),
         (503, json!({}), invalid, None),
-        (404, json!({"error":"private diagnostic"}), invalid, None),
+        (
+            404,
+            json!({"error":"private diagnostic mentions HTTP 500 and HTTP 503"}),
+            invalid,
+            None,
+        ),
+        (
+            500,
+            json!({"code":invalid,"status":500,"detail":"private diagnostic",
+                "details":{"canAccept":true}}),
+            invalid,
+            None,
+        ),
         (
             403,
             json!({"error":{"code":"forbidden","message":"private diagnostic"}}),
@@ -1841,51 +1853,59 @@ fn series_reads_distinguish_invalid_protocol_from_known_http_errors() {
             "internal_error",
             Some(500),
         ),
+        (
+            200,
+            json!({"role":"lead","canAccept":true,"message":"private diagnostic"}),
+            "protocol",
+            None,
+        ),
     ] {
         server.state.lock().unwrap().series_reply = Some((status, reply));
+        let structured =
+            (status != 200).then(|| json!({"code":code,"status":expected_status,"details":null}));
+        let check_message = |message: &str| {
+            assert!(message.contains("authority is unknown"), "{message}");
+            if status == 200 {
+                assert!(
+                    message.contains("inconsistent series response"),
+                    "{message}"
+                );
+            }
+            if let Some(http) = expected_status {
+                assert!(message.contains(&format!("HTTP {http}")), "{message}");
+            } else {
+                assert!(message.contains("server supports series"), "{message}");
+                for forbidden in ["HTTP", "200", "403", "404", "500", "503"] {
+                    assert!(!message.contains(forbidden), "{message}");
+                }
+            }
+        };
         for args in [
             ["--json", "task", "series", "D-1"],
             ["--json", "status", "--series", "D-1"],
         ] {
             let out = cli(root, run, &args);
             assert!(
-                !out.status.success() && out.stdout.is_empty(),
+                out.status.code() == Some(1) && out.stdout.is_empty(),
                 "{args:?} {status}"
             );
             let result: Value = serde_json::from_slice(&out.stderr).unwrap();
             let error = &result["error"];
             assert_eq!(error["code"], code);
-            assert_eq!(error.get("status"), Some(&json!(expected_status)));
-            assert_eq!(error["details"], Value::Null);
-            let message = error["message"].as_str().unwrap();
-            assert!(message.contains("authority is unknown"), "{message}");
-            if expected_status.is_none() {
-                assert!(message.contains("server supports series"), "{message}");
-                assert!(!message.contains("404") && !message.contains("403"));
-            } else {
-                assert!(message.contains(&format!("HTTP {status}")));
+            for field in ["status", "details"] {
+                assert_eq!(error.get(field), structured.as_ref().map(|p| &p[field]));
             }
+            check_message(error["message"].as_str().unwrap());
             assert!(!result.to_string().contains("private diagnostic"));
             assert!(!result.to_string().contains("canAccept"));
         }
         let answers = mcp_calls(root, run, "full", &[("task_series", json!({"id":"D-1"}))]);
         assert_eq!(answers[0]["isError"], true);
-        assert_eq!(
-            answers[0]["structuredContent"],
-            json!({"code":code,"status":expected_status,"details":null})
-        );
+        assert_eq!(answers[0].get("structuredContent"), structured.as_ref());
+        check_message(answers[0]["content"][0]["text"].as_str().unwrap());
         assert!(!answers[0].to_string().contains("private diagnostic"));
+        assert!(!answers[0].to_string().contains("canAccept"));
     }
-
-    server.state.lock().unwrap().series_reply = Some((
-        200,
-        json!({"role":"lead","canAccept":true,"message":"private diagnostic"}),
-    ));
-    let malformed = cli(root, run, &["--json", "task", "series", "D-1"]);
-    assert!(!malformed.status.success() && malformed.stdout.is_empty());
-    let message = String::from_utf8(malformed.stderr).unwrap();
-    assert!(message.contains("inconsistent series response"));
-    assert!(!message.contains("private diagnostic") && !message.contains("canAccept"));
 
     // A decoded not_found retains its existing non-authoritative view.
     server.state.lock().unwrap().series_reply = Some((404, json!({"error":{"code":"not_found"}})));
@@ -5964,6 +5984,11 @@ fn required_agent_named_catalog_preserves_strict_expansion_errors() {
     assert!(server.seen("POST", "/api/v1/zones/claims").is_empty());
 }
 
+// Run the macOS cloud suite with a short physical TMPDIR:
+//   ly_tmp="$(mktemp -d /private/tmp/ly-tests.XXXXXX)"
+//   TMPDIR="$ly_tmp" /path/to/cloud-test-binary
+// On macOS, /var and /tmp are symlinks. A short physical path also leaves
+// room for the Unix socket suffix.
 #[test]
 fn offline_started_agent_catalog_put_and_get_work_after_cloud_key_create() {
     use lockyard_cloud_client::{Call, ipc_credential_proof};
@@ -5974,19 +5999,12 @@ fn offline_started_agent_catalog_put_and_get_work_after_cloud_key_create() {
     server.state.lock().unwrap().api_offline = true;
     let dir = cloud_project(&server);
     let runtime = tempfile::tempdir().unwrap();
-    let _agent = start_agent_until(dir.path(), runtime.path(), false);
-    assert!(
-        !runtime
-            .path()
-            .join("state/lockyard/encryption.json")
-            .exists()
-    );
+    // Key creation checks every ancestor of the state directory for symlinks.
+    let run = runtime.path().canonicalize().unwrap();
+    let _agent = start_agent_until(dir.path(), &run, false);
+    assert!(!run.join("state/lockyard/encryption.json").exists());
     server.state.lock().unwrap().api_offline = false;
-    let created = cli(
-        dir.path(),
-        runtime.path(),
-        &["--json", "cloud", "key", "create"],
-    );
+    let created = cli(dir.path(), &run, &["--json", "cloud", "key", "create"]);
     let key = json_of(&created);
     assert_eq!(key["created"], true);
     server.state.lock().unwrap().encryption_key_id = Some(key["key_id"].as_str().unwrap().into());
@@ -5998,7 +6016,7 @@ fn offline_started_agent_catalog_put_and_get_work_after_cloud_key_create() {
         json!({"expected_revision":0,
             "catalog":{"version":1,"zones":{"private-zone":["src"]},"groups":{}}}),
     );
-    let mut stream = UnixStream::connect(socket(runtime.path())).unwrap();
+    let mut stream = UnixStream::connect(socket(&run)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -6023,7 +6041,7 @@ fn offline_started_agent_catalog_put_and_get_work_after_cloud_key_create() {
             .unwrap()
             .starts_with("lyenc1.")
     );
-    let read = cli(dir.path(), runtime.path(), &["--json", "zone", "catalog"]);
+    let read = cli(dir.path(), &run, &["--json", "zone", "catalog"]);
     assert!(
         read.status.success(),
         "offline-started agent catalog read failed: {}",

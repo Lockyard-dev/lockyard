@@ -4602,16 +4602,17 @@ mod tests {
             workers.iter().all(JoinHandle::is_finished)
         });
         let starts = rig.server.claims_started.lock().unwrap().clone();
-        assert_eq!(starts.len(), 10);
         for worker in workers {
             let (session, arrived, reply) = worker.join().unwrap();
             assert!(reply.error.is_none(), "{session}: {:?}", reply.error);
             assert!(
                 starts
                     .iter()
-                    .any(|(name, start)| name == &session && *start >= arrived)
+                    .any(|(name, start)| name == &session && *start >= arrived),
+                "no claims read after arrival for {session}; claims reads started: {starts:?}"
             );
         }
+        assert_eq!(starts.len(), 10, "claims reads started: {starts:?}");
         // Ten sessions × (five mandatory + one open-mail peek).
         assert_eq!(rig.server.calls.lock().unwrap().len(), 60);
         let reads = rig.daemon.shared.status_reads.lock().unwrap();
@@ -5180,11 +5181,9 @@ mod tests {
         }
         rig.server.hang_ms.store(100, Ordering::SeqCst);
         let before = rig.server.calls_to("/api/v1/bus/inbox");
-        let read = rig
-            .daemon
-            .handle(status_read("me", 500))
-            .status_read
-            .unwrap();
+        let reply = rig.daemon.handle(status_read("me", 500));
+        assert!(reply.error.is_none(), "{:?}", reply.error);
+        let read = reply.status_read.expect("status read returned no snapshot");
         assert_eq!(read.unread, Some(7));
         assert_eq!(read.freshness["sections"]["unread"]["source"], "stale");
         assert_eq!(read.freshness["sections"]["unread"]["available"], true);
@@ -5230,11 +5229,9 @@ mod tests {
         // Failed unread attempt + open-mail peek (also fails under fail_inbox_for).
         assert_eq!(rig.server.calls_to("/api/v1/bus/inbox"), before + 2);
         rig.daemon.shared.write_view().unread.remove("me");
-        let unknown = rig
-            .daemon
-            .handle(status_read("me", 500))
-            .status_read
-            .unwrap();
+        let reply = rig.daemon.handle(status_read("me", 500));
+        assert!(reply.error.is_none(), "{:?}", reply.error);
+        let unknown = reply.status_read.expect("status read returned no snapshot");
         assert_eq!(
             unknown.unread, None,
             "unknown mail is never invented as zero"

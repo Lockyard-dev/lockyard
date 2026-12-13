@@ -170,25 +170,31 @@ fn env_agent_from(mut lookup: impl FnMut(&str) -> Option<String>) -> Option<Stri
 // CLI and MCP reads only. Never infer an HTTP status from the diagnostic,
 // which can include a fragment of a malformed response body.
 fn series_read_error(mut error: Error) -> Error {
-    if let Error::Cloud {
-        code,
-        status,
-        details,
-        message,
-    } = &mut error
-    {
-        *message = match status {
-            Some(http) => {
+    const HINT: &str = "Check whether the server supports series";
+    match &mut error {
+        Error::Cloud {
+            code,
+            status,
+            details,
+            message,
+        } => {
+            *message = if code == "protocol_response_invalid" {
+                *status = None;
+                format!(
+                    "Invalid series response. Acceptance authority is unknown. {HINT} and matches the client protocol."
+                )
+            } else if let Some(http) = status {
                 format!("Series read failed (HTTP {http}). Acceptance authority is unknown.")
-            }
-            None if code == "protocol_response_invalid" => {
-                "Invalid series response. Acceptance authority is unknown. \
-                Check whether the server supports series and matches the client protocol."
-                    .into()
-            }
-            None => return error,
-        };
-        *details = Value::Null;
+            } else {
+                return error;
+            };
+            *details = Value::Null;
+        }
+        Error::Protocol(message) => {
+            *message =
+                format!("inconsistent series response. Acceptance authority is unknown. {HINT}");
+        }
+        _ => {}
     }
     error
 }

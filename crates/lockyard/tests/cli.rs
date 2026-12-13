@@ -888,7 +888,13 @@ fn required_e2ee_cloud_hooks_never_contact_a_legacy_agent() {
     use std::io::Read;
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
-    let dir = tempfile::tempdir().unwrap();
+    // On macOS a long TMPDIR can make the fixture socket exceed SUN_LEN.
+    let dir = if cfg!(target_os = "macos") {
+        tempfile::tempdir_in("/private/tmp")
+    } else {
+        tempfile::tempdir()
+    }
+    .unwrap();
     let state = dir.path().join(".lockyard");
     std::fs::create_dir(&state).unwrap();
     std::fs::write(
