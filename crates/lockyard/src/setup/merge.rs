@@ -618,6 +618,28 @@ mod tests {
     }
 
     #[test]
+    fn codex_custom_invocations_remain_user_owned() {
+        let path = "hooks.json";
+        for command in [
+            "lockyard hook codex --agent alice",
+            "/opt/bin/lockyard hook codex",
+        ] {
+            let mut custom = codex_hook();
+            custom["hooks"][0]["command"] = json!(command);
+            let original = json!({"hooks":{"PreToolUse":[custom]}});
+            let current = original.to_string();
+            assert!(!codex_hooks_present(&current));
+            // A custom invocation can run alongside the managed one. Setup
+            // does not interpret shell commands or replace the user's hook.
+            let merged = codex_hooks_set(path, Some(&current)).unwrap();
+            let doc: Value = serde_json::from_str(&merged).unwrap();
+            assert_eq!(doc["hooks"]["PreToolUse"], json!([custom, codex_hook()]));
+            let removed = codex_hooks_remove(path, &merged).unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&removed).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn an_mcp_entry_joins_other_servers_and_keeps_other_keys() {
         let existing = r#"{"theme":"dark","mcpServers":{"other":{"command":"x"}}}"#;
         let written = mcp_set("m.json", Some(existing), false).unwrap();

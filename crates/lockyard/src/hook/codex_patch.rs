@@ -2,6 +2,10 @@
 
 //! A Codex patch can write several paths. The ordinary edit check only rules out
 //! a conflict. Here every target must also belong to the calling session.
+//! This guard covers PreToolUse events named `apply_patch` with patch text in
+//! `tool_input.command`. Check claims separately for manual edits, shell
+//! redirects and commands such as `sed -i`, which do not use this route.
+//!
 //! This is a PreToolUse snapshot. Neither filesystem names nor claim leases
 //! can be locked across the handoff to Codex. A release or a path replacement
 //! after its last observation requires enforcement by the writer itself.
@@ -159,7 +163,8 @@ impl<T: Transport> Transport for PatchTransport<T> {
             body["mode"] = json!("exclusive");
         }
         let value = self.0.call(&request)?;
-        if request.path.starts_with("/api/v1/zones/claims?") {
+        if request.method == "GET" && request.path.split('?').next() == Some("/api/v1/zones/claims")
+        {
             let claims = value
                 .as_array()
                 .or_else(|| value["claims"].as_array())

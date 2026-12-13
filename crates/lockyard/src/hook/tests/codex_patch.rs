@@ -49,6 +49,7 @@ fn all_operations_require_own_exclusive_coverage_of_every_path() {
             format!("*** Add File: {prefix}/new dir/add.rs\n+ok"),
             format!("*** Delete File: {prefix}/delete.rs"),
             format!("*** Update File: {prefix}/edit.rs\n@@\n-one\n+two"),
+            format!("*** Update File: {prefix}/edit.rs\n@@\n-one\n+two\n*** End of File"),
             format!("*** Update File: owned/file\n*** Move to: {prefix}/new\n@@\n-x\n+y"),
             format!("*** Update File: {prefix}/old\n*** Move to: owned/new\n@@\n-x\n+y"),
             format!(
@@ -57,10 +58,12 @@ fn all_operations_require_own_exclusive_coverage_of_every_path() {
         ] {
             let mut input = event(&store, &body);
             assert_eq!(denied(&input, None, 2), should_deny, "{body}");
-            let patch = input["tool_input"]["command"].as_str().unwrap();
-            input["tool_input"]["command"] =
-                json!(format!("<<'EOF'\n{patch}EOF").replace('\n', "\r\n"));
-            assert_eq!(denied(&input, Some("me"), 2), should_deny, "{body}");
+            let patch = input["tool_input"]["command"].as_str().unwrap().to_owned();
+            for start in ["<<EOF", "<<'EOF'", "<<\"EOF\""] {
+                input["tool_input"]["command"] =
+                    json!(format!("{start}\n{patch}EOF").replace('\n', "\r\n"));
+                assert_eq!(denied(&input, Some("me"), 2), should_deny, "{start} {body}");
+            }
         }
     }
     let mut input = event(&store, "*** Add File: owned/ok\n+data");
@@ -79,7 +82,7 @@ fn mismatched_owner_and_malformed_tool_names_do_not_use_another_route() {
         .unwrap();
     let mut input = event(&store, "*** Add File: owned/doc\n+x");
     assert!(denied(&input, Some("inherited"), 2));
-    for name in [" apply_patch", "apply_patch\n", "Apply_Patch"] {
+    for name in ["", " ", " apply_patch", "apply_patch\n", "Apply_Patch"] {
         input["tool_name"] = json!(name);
         assert!(denied(&input, None, 2), "{name}");
     }
@@ -260,6 +263,39 @@ fn shared_partial_and_foreign_grants_are_not_authority() {
     claim.mode = ClaimMode::Exclusive;
     claim.holder_available = Some(false);
     assert!(expiry(&claim, "me", &path).is_none());
+}
+
+#[test]
+fn claim_mode_is_required_with_or_without_query_parameters() {
+    struct Fixture(Value);
+    impl Transport for Fixture {
+        fn call(&self, _: &Call) -> std::result::Result<Value, ClientError> {
+            Ok(self.0.clone())
+        }
+    }
+    for query in ["", "?session=me", "?path=src&session=me"] {
+        let request = Call::get("me", format!("/api/v1/zones/claims{query}"));
+        let claim = json!({"id":1,"session":"me","paths":["src"]});
+        for reply in [
+            json!([claim]),
+            json!({"claims":[claim]}),
+            json!({"items":[claim]}),
+        ] {
+            let result = PatchTransport(Fixture(reply)).call(&request);
+            assert!(
+                matches!(result, Err(ClientError::Decode(_))),
+                "{}",
+                request.path
+            );
+        }
+        let valid = json!([{"id":1,"session":"me","paths":["src"],"mode":"exclusive"}]);
+        assert_eq!(
+            PatchTransport(Fixture(valid.clone()))
+                .call(&request)
+                .unwrap(),
+            valid
+        );
+    }
 }
 
 #[test]

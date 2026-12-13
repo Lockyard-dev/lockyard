@@ -129,6 +129,15 @@ fn errors_describe_failed_stage_without_printing_connection_details() {
         "echo 'permission denied to create database private-diagnostic' >&2; exit 1",
     );
     assert_error(true, "creation privilege");
+    stub(
+        root,
+        "createdb",
+        "echo 'createdb: error: connection to server on socket private-diagnostic failed' >&2; exit 1",
+    );
+    assert_error(
+        true,
+        "createdb connection failed; check local socket, port and role",
+    );
     stub(root, "createdb", "exit 0");
     assert_error(true, "database retained");
     for (code, expected) in [

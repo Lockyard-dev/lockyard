@@ -1843,6 +1843,8 @@ fn assert_series_refused(
     );
     assert!(!out.status.success(), "CLI {action} case {index}");
     let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!error.contains("private free text"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("private free text"));
     assert!(error.contains(reason), "CLI {action} case {index}: {error}");
     let answers = mcp_calls_env(
         root,
@@ -1855,6 +1857,7 @@ fn assert_series_refused(
         &SERIES_POLICY,
     );
     assert_eq!(answers[0]["isError"], true, "MCP {action} case {index}");
+    assert!(!answers[0].to_string().contains("private free text"));
     assert!(
         answers[0]["content"][0]["text"]
             .as_str()
@@ -1891,8 +1894,7 @@ fn required_series_refusals_never_send_payload_or_legacy_transition() {
     bad_format["mode"] = json!("unknown");
     let matching = server.state.lock().unwrap().encryption_key_id.clone();
     let unsupported = json!({"error":{"code":"not_found","message":"not found"}});
-    // Same valid requests as the successful CLI and MCP cases. The local node
-    // still requires its key when the workspace preference is off.
+    // The local node requires its key for either workspace preference.
     for (index, (code, reply, key_id, pref_off, runtime, reason)) in [
         (
             404,
@@ -1925,6 +1927,14 @@ fn required_series_refusals_never_send_payload_or_legacy_transition() {
             false,
             run,
             "key id mismatch",
+        ),
+        (
+            200,
+            view.clone(),
+            matching.clone(),
+            false,
+            keyless.path(),
+            "workspace encryption key is unavailable",
         ),
         (
             200,
