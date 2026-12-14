@@ -79,6 +79,8 @@ struct State {
     refuse_registry_claim: bool,
     registry_submit_reply: Option<Value>,
     series_reply: Option<(u16, Value)>,
+    second_series_reply: Option<(u16, Value)>,
+    series_actor_id: Option<u128>,
     refuse_registry_accept: Option<(u16, Value)>,
     refuse_registry_create: Option<(u16, Value)>,
     refuse_registry_get: Option<(u16, Value)>,
@@ -383,7 +385,7 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
                 (
                     200,
                     json!({
-                        "identity":format!("token:{:032x}:{}", if claude {2} else {1}, session.as_deref().unwrap_or("alice")),
+                        "identity":format!("token:{:032x}:{}", state.series_actor_id.unwrap_or(if claude {2} else {1}), session.as_deref().unwrap_or("alice")),
                         "role":role,
                         "is_owner":is_owner,
                         "can_accept_review":matches!(role, "lead" | "owner") || claude,
@@ -536,6 +538,9 @@ fn route_reply(
 ) -> (u16, Value) {
     let route = path.split('?').next().unwrap_or_default();
     match (method, route) {
+        ("GET", "/api/v1/registry/items/D-2/series") if state.second_series_reply.is_some() => {
+            state.second_series_reply.clone().unwrap()
+        }
         ("GET", "/api/v1/registry/items/D-1/series") if state.series_reply.is_some() => {
             state.series_reply.clone().unwrap()
         }
@@ -548,6 +553,10 @@ fn route_reply(
                 _ => return (404, json!({"code":"not_found"})),
             };
             let mut receipt = state.series_reply.as_ref().unwrap().1.clone();
+            if reason == "appointed" && receipt["appointment"].is_null() {
+                receipt["appointment"] = json!("01J4QNTXXT9E7QBY3R2N6KX0AZ");
+                receipt["series"] = json!("D-1");
+            }
             receipt["reason"] = json!(reason);
             receipt["canAccept"] = json!(false);
             receipt["version"] = json!(10);
@@ -1693,6 +1702,136 @@ fn required_series_cli(root: &Path, runtime: &Path, args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap()
+}
+
+#[test]
+fn series_chat_binds_the_authenticated_workspace_and_requires_a_separate_owner() {
+    let server = Server::start();
+    let dir = cloud_project(&server);
+    let runtime = tempfile::tempdir().unwrap();
+    let (root, run) = (dir.path(), runtime.path());
+    required_catalog_fixture(&server, root, run);
+    let session = "01900000-0000-7000-8000-000000000012";
+    let chat = || {
+        let mut cmd = binary(root, run);
+        cmd.envs(SERIES_POLICY)
+            .env("LOCKYARD_AGENT", session)
+            .env("CODEX_THREAD_ID", session)
+            .env("LOCKYARD_TOKEN", "test-token")
+            .args(["--json", "task", "series-chat"]);
+        cmd
+    };
+    assert!(
+        !chat()
+            .env("LOCKYARD_PARENT_CLAIM", "41")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !chat()
+            .env("CODEX_THREAD_ID", "different")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let address = json_of(&chat().output().unwrap());
+    let direct = address["chat"].as_str().unwrap();
+    assert_eq!(
+        direct,
+        format!("{COMMIT_EVIDENCE_WORKSPACE}/{COMMIT_EVIDENCE_WORKSPACE}/{session}")
+    );
+    assert_eq!(address["leadConfirmed"], false);
+    assert!(!address.to_string().contains("test-token"));
+
+    let request = |target: &str, member: &str| {
+        required_series_cli(
+            root,
+            run,
+            &[
+                "series-appoint-chat",
+                "--chat",
+                target,
+                "--decision",
+                "DEC-1",
+                "--until",
+                "2030-01-01T00:00:00Z",
+                "--key",
+                "01J4QNTXXT9E7QBY3R2N6KX0AZ",
+                "--no-extra-writers",
+                "--member",
+                "D-1:ordinary",
+                "--member",
+                member,
+            ],
+        )
+    };
+    let mut view = required_series_view();
+    server.state.lock().unwrap().series_reply = Some((200, view.clone()));
+    let path = format!("{SERIES_ROUTE}/appointment");
+    assert!(!request(direct, "D-2:contract").status.success());
+    server.state.lock().unwrap().survey_default_role = Some("owner".into());
+    assert!(!chat().output().unwrap().status.success());
+    assert!(!request(direct, "D-2:contract").status.success());
+    server.state.lock().unwrap().series_actor_id = Some(3);
+    let target = direct.to_owned();
+    let lead = COMMIT_EVIDENCE_WORKSPACE;
+    assert!(!request(&target, "D-2:contract").status.success());
+    view["appointment"] = Value::Null;
+    view["series"] = Value::Null;
+    view["role"] = json!("ordinary");
+    view["reason"] = json!("unassigned");
+    view["required"] = json!([]);
+    view["snapshot"] = Value::Null;
+    view["commits"] = json!([]);
+    view["mode"] = json!("observe");
+    server.state.lock().unwrap().series_reply = Some((200, view.clone()));
+    assert!(!request(&target, "D-2:contract").status.success());
+    view["mode"] = json!("enforce");
+    server.state.lock().unwrap().series_reply = Some((200, view.clone()));
+    let mut reserve = required_series_view();
+    reserve["task"] = json!("D-2");
+    server.state.lock().unwrap().second_series_reply = Some((200, reserve));
+    assert!(!request(&target, "D-2:contract").status.success());
+    view["task"] = json!("D-2");
+    server.state.lock().unwrap().second_series_reply = Some((200, view));
+    server.state.lock().unwrap().series_actor_id = Some(1);
+    assert!(!request(&target, "D-2:contract").status.success());
+    server.state.lock().unwrap().series_actor_id = Some(3);
+    assert!(!request(&target, "D-1:ordinary").status.success());
+    assert!(
+        !request(
+            &format!("00000000-0000-0000-0000-000000000004/{lead}/{session}"),
+            "D-2:contract"
+        )
+        .status
+        .success()
+    );
+    assert!(!request(&target, "D-1:unknown").status.success());
+    assert!(!request(&target, "D-1:ordinary,D-2:money").status.success());
+    assert!(server.seen("POST", &path).is_empty());
+    let sent = json_of(&request(&target, "D-2:contract"));
+    assert_eq!(sent["next"], "read_series");
+    assert_eq!(sent["receipt"]["canAccept"], false);
+    let posts = server.seen("POST", &path);
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].body["lead"],
+        json!({"token":lead,"session":session})
+    );
+    assert_eq!(
+        posts[0].body["members"],
+        json!([{"task":"D-1","risk":"ordinary","contributors":[]},{"task":"D-2","risk":"contract","contributors":[]}])
+    );
+    assert_eq!(posts[0].body["until"], "2030-01-01T00:00:00.000Z");
+    assert!(posts[0].body["previous"].is_null());
+    assert!(
+        server
+            .seen("POST", &format!("{SERIES_ROUTE}/accept"))
+            .is_empty()
+    );
 }
 
 #[test]

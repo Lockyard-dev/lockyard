@@ -436,6 +436,10 @@ pub trait Backend {
     fn registry_item_by_id(&self, _id: &str) -> Result<Value> {
         cloud("task registry")
     }
+    /// Public identity for the authenticated caller in the current workspace.
+    fn registry_actor(&self) -> Result<Value> {
+        cloud("registry actor")
+    }
     fn registry_series(&self, _id: &str) -> Result<Value> {
         cloud("task series")
     }

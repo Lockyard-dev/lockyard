@@ -1299,6 +1299,9 @@ impl<T: Transport> Backend for CloudBackend<T> {
     fn registry_item_by_id(&self, id: &str) -> Result<Value> {
         crate::registry::item_by_id(self, id, false)
     }
+    fn registry_actor(&self) -> Result<Value> {
+        Ok(self.call_cloud(&Call::get(&self.session, "/api/v1/registry/actor".into()))?)
+    }
     fn registry_series(&self, id: &str) -> Result<Value> {
         crate::registry::series(self, id)
     }

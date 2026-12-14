@@ -66,6 +66,91 @@ pub(super) fn require_series_lead(view: &Value, series: &str) -> Result<()> {
     })
 }
 
+// A public address identifies a candidate. Only the registry owner can appoint it.
+fn chat_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s != "00000000-0000-0000-0000-000000000000"
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
+            }
+        })
+}
+
+fn chat_principal(store: &dyn Backend, session: &str, owner: bool) -> Result<(String, String)> {
+    if std::env::var_os("LOCKYARD_PARENT_CLAIM").is_some() || session.is_empty() {
+        return Err(Error::Invalid("An independent session is required.".into()));
+    }
+    let actor = store.registry_actor()?;
+    let invalid = || {
+        Error::Invalid("Registry did not confirm the expected workspace, role and session.".into())
+    };
+    let workspace = actor["workspace_id"]
+        .as_str()
+        .filter(|s| chat_uuid(s))
+        .ok_or_else(invalid)?;
+    let identity = actor["identity"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("token:"))
+        .ok_or_else(invalid)?;
+    let (id, bound) = identity.split_once(':').ok_or_else(invalid)?;
+    if bound != session
+        || id.len() != 32
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || actor["is_owner"] != owner
+        || actor["role"] != (if owner { "owner" } else { "agent" })
+    {
+        return Err(invalid());
+    }
+    let public = format!(
+        "{}-{}-{}-{}-{}",
+        &id[..8],
+        &id[8..12],
+        &id[12..16],
+        &id[16..20],
+        &id[20..]
+    );
+    if !chat_uuid(&public) {
+        return Err(invalid());
+    }
+    Ok((workspace.to_owned(), public))
+}
+
+fn chat_scope(members: &[String]) -> Result<Vec<Value>> {
+    let invalid = || Error::Invalid("Specify 1 to 100 unique TASK:RISK members.".into());
+    if !(1..=100).contains(&members.len()) {
+        return Err(invalid());
+    }
+    let mut seen = std::collections::HashSet::new();
+    members
+        .iter()
+        .map(|member| {
+            let (task, risk) = member.split_once(':').ok_or_else(invalid)?;
+            if task_key(task).as_deref() != Ok(task)
+                || !seen.insert(task)
+                || !matches!(
+                    risk,
+                    "ordinary"
+                        | "critical"
+                        | "money"
+                        | "rng"
+                        | "math"
+                        | "guard"
+                        | "hook"
+                        | "rights"
+                        | "contract"
+                        | "migration"
+                )
+            {
+                return Err(invalid());
+            }
+            Ok(json!({"task":task,"risk":risk,"contributors":[]}))
+        })
+        .collect()
+}
+
 pub(super) fn run_task(
     mut opened: Opened,
     command: TaskCommand,
@@ -197,6 +282,90 @@ pub(super) fn run_task(
                 &data,
                 serde_json::to_string_pretty(&data).unwrap_or_default(),
             );
+        }
+        TaskCommand::SeriesChat => {
+            let session = resolve_agent(agent)?;
+            if !chat_uuid(&session)
+                || std::env::var("CODEX_THREAD_ID").as_deref() != Ok(session.as_str())
+            {
+                return Err(Error::Invalid(
+                    "Run from the current direct chat with its exact thread ID.".into(),
+                ));
+            }
+            let (workspace, public) = chat_principal(store, &session, false)?;
+            let chat = format!("{workspace}/{public}/{session}");
+            return output(
+                &json!({"chat":chat,"leadConfirmed":false,"next":"request_owner_appointment",
+                   "requestKey":lockyard_cloud_client::ulid()}),
+                chat,
+            );
+        }
+        TaskCommand::SeriesAppointChat {
+            chat,
+            decision,
+            until,
+            key,
+            member,
+            no_extra_writers,
+        } => {
+            let session = resolve_agent(agent)?;
+            let (workspace, owner_id) = chat_principal(store, &session, true)?;
+            let invalid = || {
+                Error::Invalid(
+                    "Check workspace, independent chat, decision, writers and future UTC expiry."
+                        .into(),
+                )
+            };
+            let parts = chat.split('/').collect::<Vec<_>>();
+            let [scope, lead, thread] = parts.as_slice() else {
+                return Err(invalid());
+            };
+            if *scope != workspace
+                || !chat_uuid(lead)
+                || !chat_uuid(thread)
+                || *lead == owner_id
+                || *thread == session
+                || !no_extra_writers
+            {
+                return Err(invalid());
+            }
+            let expiry = lockyard_core::proto::parse_rfc3339(&until)
+                .filter(|stamp| *stamp > now_ms())
+                .ok_or_else(invalid)?;
+            let canonical = rfc3339(expiry);
+            if canonical != until
+                && canonical.strip_suffix(".000Z").map(|s| format!("{s}Z")) != Some(until)
+            {
+                return Err(invalid());
+            }
+            let members = chat_scope(&member)?;
+            let first = members[0]["task"].as_str().ok_or_else(invalid)?.to_owned();
+            // No implicit takeover, renewal or fallback to a legacy transition.
+            for item in &members {
+                let view = store.registry_series(item["task"].as_str().ok_or_else(invalid)?)?;
+                if view["mode"] != "enforce"
+                    || view["reason"] != "unassigned"
+                    || !view["appointment"].is_null()
+                    || !view["series"].is_null()
+                {
+                    return Err(Error::Invalid("All members must be unassigned in enforce mode. Reconcile existing grants first.".into()));
+                }
+            }
+            let grant = json!({"previous":null,"lead":{"token":lead,"session":thread},
+                "members":members,"decision":decision,"until":canonical,"revoked":false});
+            let data =
+                store.registry_series_write(&session, &first, "appointment", &grant, &key)?;
+            let receipt = &data["receipt"];
+            if receipt["reason"] != "appointed"
+                || receipt["appointment"] != key
+                || receipt["series"] != first
+                || receipt["mode"] != "enforce"
+            {
+                return Err(Error::Protocol(
+                    "Uncertain appointment. Read the series before retrying.".into(),
+                ));
+            }
+            return output(&data, data.to_string());
         }
         TaskCommand::Series { id, require_lead } => {
             let data = series_snapshot(store, &resolve_agent(agent)?, &id)?;

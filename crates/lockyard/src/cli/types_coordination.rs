@@ -341,6 +341,28 @@ pub(super) enum TaskCommand {
         #[arg(long, value_name="SERIES", value_parser=task_key)]
         require_lead: Option<String>,
     },
+    /// Read the direct chat's public registry address. This does not confer a role.
+    SeriesChat,
+    /// Owner only. Appoint a direct chat to a new series before work starts.
+    SeriesAppointChat {
+        /// Public workspace UUID / public registry UUID / exact chat UUID.
+        #[arg(long)]
+        chat: String,
+        #[arg(long,value_parser=task_key)]
+        decision: String,
+        /// Fixed UTC expiration in RFC 3339 format, ending in Z.
+        #[arg(long)]
+        until: String,
+        /// Fresh ULID. Retain it and the full command for reconciliation.
+        #[arg(long)]
+        key: String,
+        /// Ordered members including reserve. The first identifies the series.
+        #[arg(long, required = true, value_name = "TASK:RISK")]
+        member: Vec<String>,
+        /// Confirm there are no additional writers outside registry history.
+        #[arg(long, required = true)]
+        no_extra_writers: bool,
+    },
     /// Send an explicit series operation. Retain the same ULID and file on retry.
     SeriesWrite {
         #[arg(value_parser=task_key)]

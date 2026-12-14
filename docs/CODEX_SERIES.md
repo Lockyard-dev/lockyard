@@ -24,6 +24,41 @@ can authorize acceptance. An older or disabled server or invisible task may retu
 series_or_task_unavailable. No series action is sent in that case. A malformed
 response or a transport failure stops the operation. Never retry through legacy accept.
 
+## Pair a direct chat before any writer claims work
+
+An independent direct chat may read its public address in the selected workspace.
+
+```sh
+lockyard --agent "${CODEX_THREAD_ID:?}" --json task series-chat
+```
+
+The address contains the workspace UUID, the public registry credential UUID and
+the exact thread UUID. It contains no credential material. It identifies a
+candidate and proves neither owner intent nor the origin of a Desktop message.
+The registry checks the authenticated caller. The owner independently checks
+the thread and public identity against their own records before appointing it.
+
+From a separate authenticated **owner** terminal in the same workspace, enter
+the complete ordered list including reserve. The first item identifies the series.
+Use the public address from the direct chat. The JSON result includes a fresh
+requestKey ULID for one operation. Keep that value for retries of that operation.
+
+```sh
+lockyard --agent "${OWNER_SESSION:?}" --json task series-appoint-chat \
+  --chat "${CHAT_ADDRESS:?}" --decision DEC-42 --until 2030-01-01T00:00:00Z \
+  --member FE-0086:ordinary --member FE-0087:contract \
+  --key "${APPOINTMENT_ULID:?}" --no-extra-writers
+```
+
+Use this shortcut only before starting a new series with no additional writers
+outside registry history. For contributors, a coordinator, a transfer, a renewal
+or a revocation, use the full owner appointment below. Keep the exact arguments.
+On a lost reply read every member first. If the appointment matches the operation
+key, verify the assignment from the direct chat. If all members remain unassigned,
+retry only with identical arguments and key. Reconcile any other state with the
+owner. No command here submits work or accepts a task. An appointment receipt
+cannot replace a fresh lead check on every open member.
+
 ## Confirm the lead before delegating
 
 Once the owner has appointed the lead, run this read from that chat for each
