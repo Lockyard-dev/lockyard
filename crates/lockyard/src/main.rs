@@ -211,6 +211,22 @@ fn series_snapshot(store: &dyn Backend, agent: &str, id: &str) -> Result<Value> 
                 "excludedPaths":c.excluded_paths,"mode":c.mode,"holderAvailable":c.holder_available})).collect()),
         Err(_)=>Value::Null,
     };
+    // Compute this for every focused CLI and MCP read, including after a transfer.
+    // Scripts can additionally require a specific series and a successful exit.
+    state["leadConfirmed"] = json!(
+        state["series"]
+            .as_str()
+            .is_some_and(|series| require_series_lead(&state, series).is_ok())
+    );
+    if state["leadConfirmed"] != true
+        && matches!(
+            state["next"].as_str(),
+            Some("lead_accept" | "delegate_to_independent_executor")
+        )
+    {
+        state["next"] = json!("check_lead_appointment");
+        state["canAccept"] = json!(false);
+    }
     Ok(state)
 }
 
@@ -436,9 +452,14 @@ fn run(cli: Cli, cwd: &Path) -> Result<Output> {
         | Command::Context {
             series: Some(id), ..
         }
-        | Command::Workflow(WorkflowCommand::Series { id }) => {
-            run_task(open()?, TaskCommand::Series { id }, agent.as_ref())
-        }
+        | Command::Workflow(WorkflowCommand::Series { id }) => run_task(
+            open()?,
+            TaskCommand::Series {
+                id,
+                require_lead: None,
+            },
+            agent.as_ref(),
+        ),
         Command::Status { lost, series: None } => {
             if let Some(out) = no_cloud_access_output(cwd, name.as_deref())? {
                 return Ok(out);

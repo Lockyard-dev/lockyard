@@ -336,6 +336,10 @@ pub(super) enum TaskCommand {
     Series {
         #[arg(value_parser=task_key)]
         id: String,
+        /// Require an active independent lead appointment for this series before delegation.
+        /// Reads the current session. Success does not imply the submission can be accepted.
+        #[arg(long, value_name="SERIES", value_parser=task_key)]
+        require_lead: Option<String>,
     },
     /// Send an explicit series operation. Retain the same ULID and file on retry.
     SeriesWrite {

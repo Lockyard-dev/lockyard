@@ -654,6 +654,12 @@ fn series_view(mut v: Value, id: &str) -> Result<Value> {
         "ready" => "lead_accept",
         "await_reviews" => "collect_independent_reports",
         "resubmit" | "changes_required" | "missing_evidence" | "full_sha_required"
+        | "await_submission"
+            if v["role"] == "lead" =>
+        {
+            "delegate_to_independent_executor"
+        }
+        "resubmit" | "changes_required" | "missing_evidence" | "full_sha_required"
         | "await_submission" => "submit_verified_commit",
         "independent_lead_required" | "unassigned" | "lead_inactive" | "expired" | "revoked" => {
             "request_owner_appointment"
@@ -664,6 +670,7 @@ fn series_view(mut v: Value, id: &str) -> Result<Value> {
         _ => "hold",
     };
     v["missing"] = json!(missing);
+    v.as_object_mut().ok_or_else(bad)?.remove("leadConfirmed");
     v["next"] = json!(next);
     Ok(v)
 }
@@ -673,6 +680,9 @@ pub(crate) fn series<T: Transport>(backend: &CloudBackend<T>, id: &str) -> Resul
     let call = Call::get(&backend.session, format!("{ITEMS}/{id}/series"));
     match backend.call_cloud(&call) {
         Ok(value) => series_view(value, &id),
+        Err(e) if e.status() == Some(404) && e.code() == Some("series_disabled") => Ok(
+            json!({"task":id,"mode":"unavailable","role":"ordinary","reason":"series_disabled","next":"verify_server_mode","canAccept":false}),
+        ),
         Err(e) if matches!(e.status(), Some(404 | 405 | 501)) => Ok(
             json!({"task":id,"mode":"unavailable","role":"ordinary","reason":"series_or_task_unavailable","next":"verify_server_and_task","canAccept":false}),
         ),

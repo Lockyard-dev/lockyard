@@ -24,6 +24,31 @@ can authorize acceptance. An older or disabled server or invisible task may retu
 series_or_task_unavailable. No series action is sent in that case. A malformed
 response or a transport failure stops the operation. Never retry through legacy accept.
 
+## Confirm the lead before delegating
+
+Once the owner has appointed the lead, run this read from that chat for each
+member of the series. The first argument identifies the task. The last argument
+identifies the expected series by its first member.
+
+```sh
+lockyard --agent "${CODEX_THREAD_ID:?}" --json task series FE-0087 --require-lead FE-0086
+```
+
+All focused CLI and MCP reads compute `leadConfirmed` from the authenticated
+response, current time and claim lookup. The flag also checks the expected
+series and exits unsuccessfully on mismatch or missing confirmation. A session
+name alone grants no permissions. The server checks the appointed identity.
+Check the returned appointment against the owner's current appointment and
+repeat the read after a transfer, interruption or renewal.
+
+With `await_submission`, delegate claiming, evidence and submission to an
+independent executor. With `await_reviews`, obtain the missing reports.
+In both cases the lead can be confirmed while `canAccept` remains false.
+Only `ready` with `canAccept=true` permits the separate acceptance operation
+after checking the current snapshot and version. A conflict on any open member
+blocks an enforced appointment for the whole series. A disabled registry can
+report `series_disabled`. An incompatible reply leaves the role unconfirmed.
+
 ## Explicit operations
 
 In an owner-approved workspace use task series-write TASK ACTION --payload FILE --key ULID

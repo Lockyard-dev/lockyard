@@ -3,6 +3,69 @@
 use super::*;
 use lockyard_core::task_search::TaskSearch;
 
+// A series role is authenticated by the registry for the caller. A local name,
+// an appointment receipt or an old snapshot cannot replace a fresh read.
+pub(super) fn require_series_lead(view: &Value, series: &str) -> Result<()> {
+    let reason = view["reason"].as_str().unwrap_or_default();
+    let failure = if view["mode"] == "unavailable" {
+        if reason == "series_disabled" {
+            "series_disabled"
+        } else {
+            "series_unavailable"
+        }
+    } else if view["mode"] != "enforce" {
+        "series_not_enforced"
+    } else if matches!(
+        reason,
+        "independent_lead_required"
+            | "unassigned"
+            | "lead_inactive"
+            | "expired"
+            | "revoked"
+            | "policy_stop"
+    ) {
+        reason
+    } else if view["series"] != series || !view["appointment"].is_string() {
+        "series_scope_mismatch"
+    } else if view["role"] != "lead" {
+        "lead_required"
+    } else if view["until"]
+        .as_str()
+        .and_then(lockyard_core::proto::parse_rfc3339)
+        .is_none_or(|end| end <= now_ms())
+    {
+        "expired"
+    } else if !view["sessionClaims"].is_array() {
+        "series_claims_unknown"
+    } else if !matches!(
+        reason,
+        "await_submission"
+            | "await_reviews"
+            | "ready"
+            | "changes_required"
+            | "resubmit"
+            | "missing_evidence"
+            | "full_sha_required"
+    ) || (reason == "changes_required" && view["snapshot"].is_null())
+        || (reason == "await_submission"
+            && (!view["snapshot"].is_null()
+                || view["commits"] != json!([])
+                || view["passed"] != json!([])))
+        || (reason == "await_reviews"
+            && (view["snapshot"].is_null() || view["missing"] == json!([])))
+    {
+        "series_not_ready"
+    } else {
+        return Ok(());
+    };
+    Err(Error::Cloud {
+        code: failure.into(),
+        status: None,
+        details: Value::Null,
+        message: format!("Lead preflight failed ({failure}). Do not delegate or accept."),
+    })
+}
+
 pub(super) fn run_task(
     mut opened: Opened,
     command: TaskCommand,
@@ -135,8 +198,11 @@ pub(super) fn run_task(
                 serde_json::to_string_pretty(&data).unwrap_or_default(),
             );
         }
-        TaskCommand::Series { id } => {
+        TaskCommand::Series { id, require_lead } => {
             let data = series_snapshot(store, &resolve_agent(agent)?, &id)?;
+            if let Some(series) = require_lead {
+                require_series_lead(&data, &series)?;
+            }
             return output(&data, data.to_string());
         }
         TaskCommand::SeriesWrite {

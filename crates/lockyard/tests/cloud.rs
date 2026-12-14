@@ -1695,6 +1695,114 @@ fn required_series_cli(root: &Path, runtime: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[test]
+fn required_series_lead_preflight_is_fresh_scoped_and_read_only() {
+    let server = Server::start();
+    let dir = cloud_project(&server);
+    let runtime = tempfile::tempdir().unwrap();
+    let (root, run) = (dir.path(), runtime.path());
+    required_catalog_fixture(&server, root, run);
+    let check = |code, reply| {
+        server.state.lock().unwrap().series_reply = Some((code, reply));
+        required_series_cli(root, run, &["series", "D-1", "--require-lead", "D-1"])
+    };
+    let mut start = required_series_view();
+    start["until"] = json!(HOLD_EXPIRES_AT);
+    start["reason"] = json!("await_submission");
+    start["commits"] = json!([]);
+    start["snapshot"] = Value::Null;
+    let first = json_of(&check(200, start.clone()));
+    assert_eq!(
+        first,
+        json_of(&required_series_cli(root, run, &["series", "D-1"]))
+    );
+    assert_eq!(first["next"], "delegate_to_independent_executor");
+    assert_eq!(first["leadConfirmed"], true);
+    assert_eq!(first["canAccept"], false);
+    let mut review = required_series_view();
+    review["until"] = json!(HOLD_EXPIRES_AT);
+    let pending = json_of(&check(200, review.clone()));
+    assert_eq!(pending["leadConfirmed"], true);
+    assert_eq!(pending["canAccept"], false);
+    review["reason"] = json!("changes_required");
+    assert_eq!(
+        json_of(&check(200, review.clone()))["next"],
+        "delegate_to_independent_executor"
+    );
+    review["passed"] = review["required"].clone();
+    review["reason"] = json!("ready");
+    review["canAccept"] = json!(true);
+    assert_eq!(json_of(&check(200, review.clone()))["canAccept"], true);
+    review["until"] = json!("2001-01-01T00:00:00Z");
+    let mut forged = review.clone();
+    forged["leadConfirmed"] = json!(true);
+    let bad = check(200, forged);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unsupported field"));
+    server.state.lock().unwrap().series_reply = Some((200, review));
+    let stale = json_of(&required_series_cli(root, run, &["series", "D-1"]));
+    assert_eq!(stale["leadConfirmed"], false);
+    assert_eq!(stale["canAccept"], false);
+    assert_eq!(stale["next"], "check_lead_appointment");
+    for (field, value, reason) in [
+        ("role", "ordinary", "lead_required"),
+        ("role", "coordinator", "lead_required"),
+        ("role", "executor", "lead_required"),
+        ("mode", "observe", "series_not_enforced"),
+        ("series", "D-2", "series_scope_mismatch"),
+        (
+            "reason",
+            "independent_lead_required",
+            "independent_lead_required",
+        ),
+        ("reason", "policy_stop", "policy_stop"),
+        ("reason", "revoked", "revoked"),
+        ("reason", "done", "series_not_ready"),
+        ("reason", "unknown", "series_not_ready"),
+        ("reason", "await_reviews", "series_not_ready"),
+        ("until", "2001-01-01T00:00:00Z", "expired"),
+    ] {
+        let mut rejected = start.clone();
+        rejected[field] = json!(value);
+        let result = check(200, rejected);
+        assert!(!result.status.success(), "{field}={value}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(reason),
+            "{result:?}"
+        );
+    }
+    for (body, reason) in [
+        (
+            json!({"error":{"code":"series_disabled","message":"disabled"}}),
+            "series_disabled",
+        ),
+        (
+            json!({"error":{"code":"not_found","message":"missing"}}),
+            "series_unavailable",
+        ),
+        (json!({}), "protocol_response_invalid"),
+    ] {
+        let result = check(404, body);
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(reason),
+            "{result:?}"
+        );
+    }
+    let reads = server.seen("GET", SERIES_ROUTE);
+    assert_eq!(reads.len(), 22);
+    assert!(reads.iter().all(|r| r.session.as_deref() == Some("alice")));
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .seen
+            .iter()
+            .all(|r| !r.path.starts_with("/api/v1/registry/items/") || r.method == "GET")
+    );
+}
+
 fn series_operations(view: &Value) -> [(&'static str, &'static str, Value); 4] {
     [
         (
@@ -1764,6 +1872,7 @@ fn check_series_operations(workspace_required: bool) {
     );
     assert_eq!(mcp[0]["isError"], false, "{mcp:?}");
     assert_eq!(read, mcp[0]["structuredContent"]);
+    assert_eq!(read["leadConfirmed"], true);
     assert_eq!(read["snapshot"], view["snapshot"]);
     assert_eq!(read["until"], view["until"]);
     assert_eq!(read["missing"], json!(["glm", "grok"]));

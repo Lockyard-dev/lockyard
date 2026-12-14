@@ -89,7 +89,10 @@ fn series_cli_mcp_reads_match_and_only_show_own_claims() {
     };
     let cli = crate::run_task(
         opened(),
-        crate::TaskCommand::Series { id: "D-1".into() },
+        crate::TaskCommand::Series {
+            id: "D-1".into(),
+            require_lead: None,
+        },
         Some(&"worker".to_string()),
     )
     .unwrap()
@@ -108,6 +111,7 @@ fn series_cli_mcp_reads_match_and_only_show_own_claims() {
         assert_eq!(mcp["sessionClaims"].as_array().unwrap().len(), 1);
         assert_eq!(mcp["sessionClaims"][0]["id"], 11);
         assert_eq!(mcp["canAccept"], false);
+        assert_eq!(mcp["leadConfirmed"], false);
     }
 }
 
