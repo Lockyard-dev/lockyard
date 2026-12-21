@@ -653,14 +653,13 @@ fn series_view(mut v: Value, id: &str) -> Result<Value> {
     let next = match reason {
         "ready" => "lead_accept",
         "await_reviews" => "collect_independent_reports",
+        "independent_executor_required" => "use_independent_executor",
         "resubmit" | "changes_required" | "missing_evidence" | "full_sha_required"
-        | "await_submission"
-            if v["role"] == "lead" =>
-        {
-            "delegate_to_independent_executor"
-        }
-        "resubmit" | "changes_required" | "missing_evidence" | "full_sha_required"
-        | "await_submission" => "submit_verified_commit",
+        | "await_submission" => match v["role"].as_str() {
+            Some("lead") => "delegate_to_independent_executor",
+            Some("reviewer") => "await_submission",
+            _ => "submit_verified_commit",
+        },
         "independent_lead_required" | "unassigned" | "lead_inactive" | "expired" | "revoked" => {
             "request_owner_appointment"
         }
@@ -800,6 +799,34 @@ mod tests {
             "version":9,"appointment":SERIES_KEY,"until":"2030-05-18T00:00:00+00:00",
             "commits":["a".repeat(40)],"snapshot":"b".repeat(64),"mode":"enforce",
             "required":["glm","grok"],"passed":["grok","glm"],"reason":"ready","canAccept":true})
+    }
+    #[test]
+    fn series_routes_writers_without_reappointing_the_lead() {
+        let mut v = series_record();
+        v["canAccept"] = json!(false);
+        v["snapshot"] = Value::Null;
+        v["commits"] = json!([]);
+        v["passed"] = json!([]);
+        for (role, reason, next) in [
+            (
+                "ordinary",
+                "independent_executor_required",
+                "use_independent_executor",
+            ),
+            (
+                "lead",
+                "await_submission",
+                "delegate_to_independent_executor",
+            ),
+            ("ordinary", "await_submission", "submit_verified_commit"),
+            ("reviewer", "await_submission", "await_submission"),
+        ] {
+            v["role"] = json!(role);
+            v["reason"] = json!(reason);
+            let read = series_view(v.clone(), "FE-0086").unwrap();
+            assert_eq!(read["next"], next);
+            assert_eq!(read["canAccept"], false);
+        }
     }
     #[test]
     fn series_current_and_invalid_grants() {
