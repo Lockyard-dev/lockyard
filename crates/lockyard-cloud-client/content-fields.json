@@ -762,6 +762,10 @@
       "property": "rejectedSnapshot"
     },
     {
+      "schema": "SeriesState",
+      "property": "leadMayContribute"
+    },
+    {
       "schema": "SeriesVerdict",
       "property": "snapshot"
     },

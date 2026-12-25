@@ -1942,6 +1942,60 @@ fn required_series_lead_preflight_is_fresh_scoped_and_read_only() {
     );
 }
 
+#[test]
+fn required_series_authoring_lead_needs_current_confirmation_and_cannot_accept_early() {
+    let server = Server::start();
+    let dir = cloud_project(&server);
+    let runtime = tempfile::tempdir().unwrap();
+    let (root, run) = (dir.path(), runtime.path());
+    required_catalog_fixture(&server, root, run);
+    let check = |code, reply| {
+        server.state.lock().unwrap().series_reply = Some((code, reply));
+        required_series_cli(root, run, &["series", "D-1", "--require-lead", "D-1"])
+    };
+    let mut own = required_series_view();
+    own["until"] = json!(HOLD_EXPIRES_AT);
+    own["reason"] = json!("await_submission");
+    own["commits"] = json!([]);
+    own["snapshot"] = Value::Null;
+    own["leadMayContribute"] = json!(true);
+    let enabled = json_of(&check(200, own.clone()));
+    assert_eq!(enabled["next"], "submit_or_delegate");
+    assert_eq!(enabled["leadConfirmed"], true);
+    assert_eq!(enabled["canAccept"], false);
+    own["until"] = json!("2001-01-01T00:00:00Z");
+    let mut invalid = own.clone();
+    invalid["leadConfirmed"] = json!(true);
+    let unsupported = check(200, invalid);
+    assert!(!unsupported.status.success());
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("unsupported field"));
+    let outdated = check(200, own);
+    assert!(!outdated.status.success());
+    assert!(String::from_utf8_lossy(&outdated.stderr).contains("expired"));
+    let expired = json_of(&required_series_cli(root, run, &["series", "D-1"]));
+    assert_eq!(expired["leadConfirmed"], false);
+    assert_eq!(expired["next"], "check_lead_appointment");
+    assert_ne!(expired["leadMayContribute"], true);
+    assert_eq!(expired["canAccept"], false);
+    let mut correction = required_series_view();
+    correction["until"] = json!(HOLD_EXPIRES_AT);
+    correction["reason"] = json!("changes_required");
+    correction["leadMayContribute"] = json!(true);
+    let next = json_of(&check(200, correction));
+    assert_eq!(next["next"], "submit_or_delegate");
+    assert_eq!(next["canAccept"], false);
+    assert_eq!(server.seen("GET", SERIES_ROUTE).len(), 5);
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .seen
+            .iter()
+            .all(|r| !r.path.starts_with("/api/v1/registry/items/") || r.method == "GET")
+    );
+}
+
 fn series_operations(view: &Value) -> [(&'static str, &'static str, Value); 4] {
     [
         (

@@ -594,8 +594,22 @@ fn series_view(mut v: Value, id: &str) -> Result<Value> {
         .filter(|s| !s.is_empty())
         .ok_or_else(bad)?;
     let can_accept = v["canAccept"].as_bool().ok_or_else(bad)?;
+    let may_contribute = match v.get("leadMayContribute") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(bad)?,
+    };
+    let needs_writer = matches!(
+        reason,
+        "resubmit"
+            | "changes_required"
+            | "missing_evidence"
+            | "full_sha_required"
+            | "await_submission"
+    );
     let active = !required.is_empty();
     if v["task"] != id
+        || (may_contribute
+            && (!active || !needs_writer || v["mode"] != "enforce" || v["role"] != "lead"))
         || !matches!(v["mode"].as_str(), Some("observe" | "enforce"))
         || !matches!(
             v["role"].as_str(),
@@ -654,8 +668,8 @@ fn series_view(mut v: Value, id: &str) -> Result<Value> {
         "ready" => "lead_accept",
         "await_reviews" => "collect_independent_reports",
         "independent_executor_required" => "use_independent_executor",
-        "resubmit" | "changes_required" | "missing_evidence" | "full_sha_required"
-        | "await_submission" => match v["role"].as_str() {
+        _ if needs_writer => match v["role"].as_str() {
+            Some("lead") if may_contribute => "submit_or_delegate",
             Some("lead") => "delegate_to_independent_executor",
             Some("reviewer") => "await_submission",
             _ => "submit_verified_commit",
@@ -828,6 +842,57 @@ mod tests {
             assert_eq!(read["canAccept"], false);
         }
     }
+    #[test]
+    fn series_lead_authorship_is_a_server_hint_only_when_a_writer_is_needed() {
+        let mut v = series_record();
+        v["canAccept"] = json!(false);
+        v["passed"] = json!([]);
+        for reason in [
+            "resubmit",
+            "changes_required",
+            "missing_evidence",
+            "full_sha_required",
+            "await_submission",
+        ] {
+            v["reason"] = json!(reason);
+            if reason != "changes_required" {
+                v["snapshot"] = Value::Null;
+                v["commits"] = json!([]);
+            } else {
+                v["snapshot"] = json!("c".repeat(64));
+                v["commits"] = json!(["a".repeat(40)]);
+            }
+            v["leadMayContribute"] = json!(false);
+            let legacy = series_view(v.clone(), "FE-0086").unwrap();
+            assert_eq!(legacy["next"], "delegate_to_independent_executor");
+            v["leadMayContribute"] = json!(true);
+            let read = series_view(v.clone(), "FE-0086").unwrap();
+            assert_eq!(read["next"], "submit_or_delegate");
+            assert_eq!(read["canAccept"], false);
+        }
+        for (field, invalid) in [
+            ("leadMayContribute", json!("true")),
+            ("leadMayContribute", Value::Null),
+            ("leadMayContribute", json!(1)),
+            ("mode", json!("observe")),
+            ("role", json!("executor")),
+            ("role", json!("reviewer")),
+            ("role", json!("ordinary")),
+            ("role", json!("coordinator")),
+            ("reason", json!("policy_stop")),
+            ("reason", json!("revoked")),
+            ("reason", json!("expired")),
+            ("reason", json!("await_reviews")),
+        ] {
+            let mut bad = v.clone();
+            bad[field] = invalid;
+            assert!(series_view(bad, "FE-0086").is_err(), "{field}");
+        }
+        let mut ready = series_record();
+        ready["leadMayContribute"] = json!(true);
+        assert!(series_view(ready, "FE-0086").is_err());
+    }
+
     #[test]
     fn series_current_and_invalid_grants() {
         let v = series_record();

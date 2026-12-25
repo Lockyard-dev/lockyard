@@ -76,8 +76,16 @@ name alone grants no permissions. The server checks the appointed identity.
 Check the returned appointment against the owner's current appointment and
 repeat the read after a transfer, interruption or renewal.
 
-With `await_submission`, delegate claiming, evidence and submission to an
-independent executor. With `await_reviews`, obtain the missing reports.
+For work awaiting submission or correction, follow the confirmed response.
+By default the lead delegates claiming, evidence and submission to an independent
+executor. Only an enforced appointment with `leadConfirmed=true` and the server's
+`leadMayContribute=true` returns `submit_or_delegate`. The appointed lead may
+then write the change or delegate it. A series GET advertises `series_writer_hint_v1`
+in `X-Lockyard-Capabilities` so clients with older strict schemas receive the original
+response. An older server that omits the hint retains the default instructions.
+The hint is never approval to accept the work.
+
+With `await_reviews`, obtain the missing reports from independent reviewers.
 In both cases the lead can be confirmed while `canAccept` remains false.
 Only `ready` with `canAccept=true` permits the separate acceptance operation
 after checking the current snapshot and version. A conflict on any open member

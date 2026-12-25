@@ -1519,7 +1519,17 @@ impl Client {
         request = request
             .set("Authorization", &format!("Bearer {}", self.token))
             .set("X-Lockyard-Session", &session)
-            .set("X-Lockyard-Capabilities", "mail_push_v1")
+            .set(
+                "X-Lockyard-Capabilities",
+                if call.method == "GET"
+                    && call.path.starts_with("/api/v1/registry/items/")
+                    && call.path.ends_with("/series")
+                {
+                    "mail_push_v1,series_writer_hint_v1"
+                } else {
+                    "mail_push_v1"
+                },
+            )
             .set(
                 "User-Agent",
                 concat!("lockyard/", env!("CARGO_PKG_VERSION")),
@@ -4004,6 +4014,29 @@ mod tests {
             .unwrap();
         assert_eq!(result["body"], "plain");
         assert_eq!(server.requests()[1].body["body"], "plain");
+    }
+
+    #[test]
+    fn only_a_series_read_requests_the_optional_writer_hint() {
+        let server = FakeServer::start(vec![
+            Reply::json(200, json!({"ok": true})),
+            Reply::json(200, json!({"ok": true})),
+        ]);
+        let client = Client::new(&server.url(), "fixture".into()).unwrap();
+        let item = "/api/v1/registry/items/FE-0086";
+        for path in [item.to_owned(), format!("{item}/series")] {
+            client.call(&Call::get("agent-a", path)).unwrap();
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].header("x-lockyard-capabilities"),
+            Some("mail_push_v1")
+        );
+        assert_eq!(
+            requests[1].header("x-lockyard-capabilities"),
+            Some("mail_push_v1,series_writer_hint_v1")
+        );
     }
 
     #[test]

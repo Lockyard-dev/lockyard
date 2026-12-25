@@ -221,11 +221,14 @@ fn series_snapshot(store: &dyn Backend, agent: &str, id: &str) -> Result<Value> 
     if state["leadConfirmed"] != true
         && matches!(
             state["next"].as_str(),
-            Some("lead_accept" | "delegate_to_independent_executor")
+            Some("lead_accept" | "delegate_to_independent_executor" | "submit_or_delegate")
         )
     {
         state["next"] = json!("check_lead_appointment");
         state["canAccept"] = json!(false);
+        if let Some(fields) = state.as_object_mut() {
+            fields.remove("leadMayContribute");
+        }
     }
     Ok(state)
 }

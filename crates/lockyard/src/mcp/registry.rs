@@ -739,7 +739,7 @@ fn primitive_definitions() -> Vec<Value> {
         ),
         tool_def(
             "task_accept",
-            "Accept submitted work. Only Claude, after a Codex PASS.",
+            "Accept a non-series submission under the registry's review policy. For a series, read status with the task ID and use the appointed lead's series acceptance flow.",
             json!({"id": task_identifier, "note": text}),
             &["id"],
         ),

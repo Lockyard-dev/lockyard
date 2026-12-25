@@ -64,6 +64,15 @@ fn series_control_plane_has_explicit_classification_and_typed_routes() {
         );
     }
     assert!(schemas["SeriesState"]["properties"]["rejectedSnapshot"].is_object());
+    assert_eq!(
+        schemas["SeriesState"]["properties"]["leadMayContribute"]["type"],
+        "boolean"
+    );
+    assert!(
+        schemas["SeriesGrant"]["properties"]
+            .get("leadMayContribute")
+            .is_none()
+    );
 }
 
 #[test]

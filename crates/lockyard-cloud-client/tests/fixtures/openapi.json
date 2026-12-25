@@ -65775,6 +65775,9 @@
               "null",
               "string"
             ]
+          },
+          "leadMayContribute": {
+            "type": "boolean"
           }
         }
       },

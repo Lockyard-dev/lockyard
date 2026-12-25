@@ -582,7 +582,9 @@ pub(super) enum TaskCommand {
         #[arg(long, default_value = "")]
         reason: String,
     },
-    /// Accept another agent's submitted work. Only Claude, after a Codex PASS.
+    /// Accept a non-series submission under the registry's review policy.
+    /// For an appointed series check task series ID, then use task series-write ID accept
+    /// only with current approval for that snapshot and version.
     Accept {
         #[arg(value_parser = task_key)]
         id: String,
