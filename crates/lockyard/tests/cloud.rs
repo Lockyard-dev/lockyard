@@ -3832,12 +3832,20 @@ fn cloud_status_capability_http_headers_preserve_full_fallback_and_local_filteri
 #[test]
 fn cloud_status_direct_reads_claims_first_then_each_section_in_turn_on_one_connection() {
     let server = Server::start();
-    server.state.lock().unwrap().latency.response = Duration::from_millis(120);
+    {
+        let mut state = server.state.lock().unwrap();
+        state.latency.keep_alive = true;
+        state.latency.response = Duration::from_millis(120);
+    }
     let dir = cloud_project(&server);
     let runtime = tempfile::tempdir().unwrap();
     json_of(&cli(dir.path(), runtime.path(), &["--json", "status"]));
     let state = server.state.lock().unwrap();
     let events = &state.status_read_events;
+    assert_eq!(
+        state.connections, 1,
+        "the direct client must reuse its connection across all status reads"
+    );
     assert_eq!(
         events.len(),
         12,
