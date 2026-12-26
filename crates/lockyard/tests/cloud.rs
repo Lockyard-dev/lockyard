@@ -107,6 +107,8 @@ struct State {
     max_status_reads_in_flight: usize,
     status_read_events: Vec<(String, bool)>,
     status_read_starts: Vec<(String, Option<String>)>,
+    status_measurement_start: Option<Instant>,
+    status_measurements: Vec<(u128, u128, String)>,
     response_bytes: usize,
     request_timings: Vec<(String, Duration)>,
     connections: usize,
@@ -318,7 +320,9 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
         // Setup belongs to the accepted connection, but response impairments may change between
         // requests on a keep-alive connection (for example, an outage after agent warm-up).
         let latency = state.lock().unwrap().latency.clone();
+        let delay_start = Instant::now();
         thread::sleep(latency.response);
+        let actual_delay = delay_start.elapsed();
         let stall_all_inbox =
             latency.stall_inbox_all && route == "/api/v1/bus/inbox" && path.contains("all=true");
         if (latency.stall_every > 0 && request_number % latency.stall_every == 0)
@@ -485,6 +489,15 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
         {
             let mut state = state.lock().unwrap();
             state.response_bytes += text.len();
+            if let Some(start) = state.status_measurement_start
+                && delay_start >= start
+            {
+                state.status_measurements.push((
+                    delay_start.duration_since(start).as_millis(),
+                    actual_delay.as_millis(),
+                    route.clone(),
+                ));
+            }
             state
                 .request_timings
                 .push((path.clone(), request_started.elapsed()));
@@ -4631,7 +4644,8 @@ fn cloud_status_ten_agent_callers_wait_with_bounded_http_workers() {
     let dir = cloud_project(&server);
     let runtime = tempfile::tempdir().unwrap();
     let _agent = start_agent(dir.path(), runtime.path());
-    json_of(&cli(dir.path(), runtime.path(), &["--json", "status"]));
+    let warm = json_of(&cli(dir.path(), runtime.path(), &["--json", "status"]));
+    assert_eq!(warm["freshness"]["via"], "agent");
     // Let upkeep finish the warm-up pass and go idle first: an idle upkeep that scans while the
     // ten callers are on the network is what once sent a duplicate inbox read (sixth section read).
     thread::sleep(Duration::from_millis(800));
@@ -4639,6 +4653,7 @@ fn cloud_status_ten_agent_callers_wait_with_bounded_http_workers() {
         let mut state = server.state.lock().unwrap();
         // Delay the measured reads, leaving the startup actor lookup outside the load test.
         state.latency.response = Duration::from_millis(120);
+        state.status_measurement_start = Some(Instant::now());
         state.max_status_reads_in_flight = 0;
         (
             state
@@ -4656,6 +4671,7 @@ fn cloud_status_ten_agent_callers_wait_with_bounded_http_workers() {
                 let barrier = Arc::clone(&barrier);
                 let socket_path = socket(runtime.path());
                 let url = &server.url;
+                let observations = &server.state;
                 scope.spawn(move || {
                     let mut stream = UnixStream::connect(socket_path).unwrap();
                     stream
@@ -4672,10 +4688,12 @@ fn cloud_status_ten_agent_callers_wait_with_bounded_http_workers() {
                     let mut line = String::new();
                     BufReader::new(stream).read_line(&mut line).unwrap();
                     let response: Value = serde_json::from_str(&line).unwrap();
-                    assert!(
-                        response.get("error").is_none_or(Value::is_null),
-                        "{response}"
-                    );
+                    if let Some(error) = response.get("error").filter(|e| !e.is_null()) {
+                        let measurements = observations.lock().unwrap().status_measurements.clone();
+                        panic!(
+                            "caller {index}: {error}; (start ms, actual delay ms, route): {measurements:?}"
+                        );
+                    }
                     let status = &response["status_read"];
                     assert!(status["claims"].is_array(), "{response}");
                     assert_eq!(status["freshness"]["claims_cached"], false, "{response}");
