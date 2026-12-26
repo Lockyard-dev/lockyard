@@ -108,7 +108,7 @@ struct State {
     status_read_events: Vec<(String, bool)>,
     status_read_starts: Vec<(String, Option<String>)>,
     status_measurement_start: Option<Instant>,
-    status_measurements: Vec<(u128, u128, String)>,
+    status_measurements: Vec<(u128, u128, String, usize)>,
     response_bytes: usize,
     request_timings: Vec<(String, Duration)>,
     connections: usize,
@@ -247,10 +247,10 @@ impl Server {
 }
 
 fn serve(mut stream: TcpStream, state: &Mutex<State>) {
-    let latency = {
+    let (latency, connection) = {
         let mut state = state.lock().unwrap();
         state.connections += 1;
-        state.latency.clone()
+        (state.latency.clone(), state.connections)
     };
     thread::sleep(latency.connect + latency.handshake);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
@@ -319,9 +319,20 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
         };
         // Setup belongs to the accepted connection, but response impairments may change between
         // requests on a keep-alive connection (for example, an outage after agent warm-up).
-        let latency = state.lock().unwrap().latency.clone();
+        let (latency, measurement_start) = {
+            let state = state.lock().unwrap();
+            (state.latency.clone(), state.status_measurement_start)
+        };
         let delay_start = Instant::now();
-        thread::sleep(latency.response);
+        // A single 120 ms sleep took up to 269 ms on hosted macOS. Bound each timer
+        // request and recheck monotonic time so the full modelled delay is still paid.
+        loop {
+            let left = latency.response.saturating_sub(delay_start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            thread::sleep(left.min(Duration::from_millis(8)));
+        }
         let actual_delay = delay_start.elapsed();
         let stall_all_inbox =
             latency.stall_inbox_all && route == "/api/v1/bus/inbox" && path.contains("all=true");
@@ -489,13 +500,12 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
         {
             let mut state = state.lock().unwrap();
             state.response_bytes += text.len();
-            if let Some(start) = state.status_measurement_start
-                && delay_start >= start
-            {
+            if let Some(start) = measurement_start {
                 state.status_measurements.push((
                     delay_start.duration_since(start).as_millis(),
                     actual_delay.as_millis(),
                     route.clone(),
+                    connection,
                 ));
             }
             state
@@ -3842,6 +3852,15 @@ fn cloud_status_capability_http_headers_preserve_full_fallback_and_local_filteri
     }
 }
 
+fn assert_status_latency(state: &State, expected_reads: usize) {
+    let samples = &state.status_measurements;
+    assert!(samples.len() >= expected_reads, "{samples:?}");
+    assert!(
+        samples.iter().all(|(_, delay, _, _)| *delay >= 120),
+        "a simulated response was released before 120 ms: {samples:?}"
+    );
+}
+
 #[test]
 fn cloud_status_direct_reads_claims_first_then_each_section_in_turn_on_one_connection() {
     let server = Server::start();
@@ -3849,15 +3868,18 @@ fn cloud_status_direct_reads_claims_first_then_each_section_in_turn_on_one_conne
         let mut state = server.state.lock().unwrap();
         state.latency.keep_alive = true;
         state.latency.response = Duration::from_millis(120);
+        state.status_measurement_start = Some(Instant::now());
     }
     let dir = cloud_project(&server);
     let runtime = tempfile::tempdir().unwrap();
     json_of(&cli(dir.path(), runtime.path(), &["--json", "status"]));
     let state = server.state.lock().unwrap();
     let events = &state.status_read_events;
+    assert_status_latency(&state, 6);
     assert_eq!(
         state.connections, 1,
-        "the direct client must reuse its connection across all status reads"
+        "expected one connection (start ms, delay ms, route, connection): {:?}",
+        state.status_measurements
     );
     assert_eq!(
         events.len(),
@@ -4691,7 +4713,7 @@ fn cloud_status_ten_agent_callers_wait_with_bounded_http_workers() {
                     if let Some(error) = response.get("error").filter(|e| !e.is_null()) {
                         let measurements = observations.lock().unwrap().status_measurements.clone();
                         panic!(
-                            "caller {index}: {error}; (start ms, actual delay ms, route): {measurements:?}"
+                            "caller {index}: {error}; (start ms, actual delay ms, route, connection): {measurements:?}"
                         );
                     }
                     let status = &response["status_read"];
@@ -4709,6 +4731,7 @@ fn cloud_status_ten_agent_callers_wait_with_bounded_http_workers() {
         }
     });
     let state = server.state.lock().unwrap();
+    assert_status_latency(&state, 60);
     assert!(
         state.max_status_reads_in_flight <= 8,
         "global HTTP cap was exceeded"
