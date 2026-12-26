@@ -41,6 +41,29 @@ pub(crate) struct PendingJournal {
     directory: PathBuf,
 }
 
+// A panicking operation poisons the mutex, but later callers recover the connection.
+// Never leave them a callback that refers to an expired foreground deadline.
+struct JournalWait<'a> {
+    db: &'a mut rusqlite::Connection,
+    previous: Option<Duration>,
+}
+
+impl JournalWait<'_> {
+    fn restore(&mut self) -> rusqlite::Result<()> {
+        if let Some(timeout) = self.previous {
+            self.db.busy_timeout(timeout)?;
+            self.previous = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for JournalWait<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
 pub(super) enum Admission {
     Inserted,
     Existing(Box<PendingWrite>),
@@ -177,11 +200,27 @@ impl PendingJournal {
         let default_ms: u32 = db
             .pragma_query_value(None, "busy_timeout", |row| row.get(0))
             .map_err(journal_error)?;
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(ClientError::JournalBusy);
         }
-        db.busy_timeout(left.min(Duration::from_millis(u64::from(default_ms))))
+        // SQLite's default handler adds up requested sleeps, not elapsed time, and
+        // starts over at each lock. Use one cutoff even if a wakeup arrives late.
+        let default_timeout = Duration::from_millis(u64::from(default_ms));
+        let cutoff = deadline.min(now + default_timeout);
+        let mut wait = JournalWait {
+            db: &mut db,
+            previous: Some(default_timeout),
+        };
+        wait.db
+            .busy_handler(Some(move |_: i32| {
+                let left = cutoff.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(5)));
+                Instant::now() < cutoff
+            }))
             .map_err(journal_error)?;
         let sql_error = |error: rusqlite::Error| {
             if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
@@ -191,13 +230,12 @@ impl PendingJournal {
             }
         };
         let result = (|| {
-            let tx = db.transaction_with_behavior(mode).map_err(sql_error)?;
+            let tx = wait.db.transaction_with_behavior(mode).map_err(sql_error)?;
             let result = operation(&tx)?;
             tx.commit().map_err(sql_error)?;
             Ok(result)
         })();
-        db.busy_timeout(Duration::from_millis(u64::from(default_ms)))
-            .map_err(journal_error)?;
+        wait.restore().map_err(journal_error)?;
         result
     }
 
@@ -1116,6 +1154,70 @@ mod tests {
                 .map_err(journal_error)
             })
             .unwrap()
+    }
+
+    #[test]
+    fn late_sqlite_contention_does_not_restart_the_foreground_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let client = client()
+            .load_pending_journal(root.path().canonicalize().unwrap())
+            .unwrap();
+        let journal = client.pending_journal.as_ref().unwrap();
+        let owner = rusqlite::Connection::open(journal.directory.join(DATABASE)).unwrap();
+        owner.execute_batch("BEGIN IMMEDIATE").unwrap();
+        journal
+            .db
+            .lock()
+            .unwrap()
+            .busy_timeout(Duration::from_millis(1_750))
+            .unwrap();
+
+        // A deferred transaction first asks for the writer lock at the UPDATE. Keep
+        // the owner alive until the call returns, with no race against its release.
+        let deadline = Instant::now() + Duration::from_millis(800);
+        let wait = journal
+            .transaction_before(TransactionBehavior::Deferred, Some(deadline), |tx| {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                let started = Instant::now();
+                let error = tx
+                    .execute("UPDATE pending_scopes SET repair_cursor = 'late'", [])
+                    .unwrap_err();
+                assert_eq!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+                Ok(started.elapsed())
+            })
+            .unwrap();
+        let restored: u32 = journal
+            .db
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(restored, 1_750);
+        assert!(wait < Duration::from_millis(400), "extra wait: {wait:?}");
+    }
+
+    #[test]
+    fn a_panicking_foreground_operation_restores_the_journal_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let client = client()
+            .load_pending_journal(root.path().canonicalize().unwrap())
+            .unwrap();
+        let journal = client.pending_journal.as_ref().unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let _ = journal.write_before::<()>(Some(deadline), |_| panic!("interrupted"));
+        }));
+        assert!(result.is_err());
+        let timeout: u32 = journal
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5_000);
     }
 
     #[test]
