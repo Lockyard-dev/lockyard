@@ -5,6 +5,10 @@ All notable changes to Lockyard are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.24] - 2026-12-26
+
+- Synchronize the cached unread-count test with the in-flight claims request. Runtime freshness and timeout settings are unchanged.
+
 ## [0.3.23] - 2026-12-26
 
 - Close the active outbox before replacing a compacted queue on Windows and recover the live log after an interrupted replacement.

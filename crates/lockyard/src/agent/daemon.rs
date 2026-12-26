@@ -5264,14 +5264,19 @@ mod tests {
         let mut rig = start_with(timing(), |_| {});
         rig.daemon.stop_workers();
         rig.daemon.shared.store_unread("me", 0, 7);
-        rig.server.hang_ms.store(60, Ordering::SeqCst);
-        let before = rig.server.calls_to("/api/v1/zones/claims");
+        // Hold only the first claims response. Delaying every route can exhaust the
+        // freshness window and turn this into a test of expiry instead of reconciliation.
+        let (started, observed) = channel();
+        let (resume, paused) = channel();
+        *rig.server.claim_gate.lock().unwrap() = Some(LostReadGate {
+            started,
+            resume: paused,
+        });
         let shared = Arc::clone(&rig.daemon.shared);
         let worker = thread::spawn(move || shared.status_read("me", None, 500));
-        wait_for("claims GET to begin", || {
-            rig.server.calls_to("/api/v1/zones/claims") > before
-        });
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
         rig.daemon.shared.store_unread("me", 0, 9);
+        resume.send(()).unwrap();
         let status = worker.join().unwrap().status_read.unwrap();
         assert_eq!(status.unread, Some(9));
         assert_eq!(status.freshness["sections"]["unread"]["source"], "view");
