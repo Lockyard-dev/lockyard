@@ -93,7 +93,9 @@ fn isolated(test: &str, scenario: impl FnOnce(&Path)) {
     .unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
-        .env(CHILD_ROOT, root.path())
+        // On macOS TMPDIR can start with /var, but the runtime sees /private/var
+        // in getcwd(). Use the physical fixture root before constructing job paths.
+        .env(CHILD_ROOT, root.path().canonicalize().unwrap())
         .env("PATH", path)
         .env(PASSTHROUGH, "fixture-forwarded-value")
         .output()
