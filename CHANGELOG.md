@@ -5,6 +5,12 @@ All notable changes to Lockyard are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.22] - 2026-12-26
+
+- Report series appointments, reviewer assignments and the server's decision on whether a lead may contribute.
+- Check patch ownership before edits and distinguish project hooks from other registrations in diagnostics.
+- Coordinate resource-intensive jobs across sessions and improve local PostgreSQL diagnostics.
+
 ## [0.3.21] - 2026-12-01
 
 - Scope revocation receipts and epochs to the project UUID, the node's workspace UUID for named projects, or the pinned signer's UUID when neither supplies one.

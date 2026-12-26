@@ -2228,13 +2228,12 @@ fn validate_request_shape(
         let object = value
             .as_object()
             .ok_or("required node request must be an object")?;
-        if let Some(name) = schema_name.filter(|name| name.starts_with("Series")) {
-            if object
+        if let Some(name) = schema_name.filter(|name| name.starts_with("Series"))
+            && object
                 .iter()
                 .any(|(field, item)| !series_metadata(name, field, item))
-            {
-                return Err("invalid public series metadata".into());
-            }
+        {
+            return Err("invalid public series metadata".into());
         }
         for (name, item) in object {
             let child = properties

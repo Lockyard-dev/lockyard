@@ -235,7 +235,8 @@ impl<T: Transport> Transport for RepositoryTransport<T> {
         deadline: Instant,
         cancellation: &Cancellation,
     ) -> Result<bool, ClientError> {
-        self.inner.registry_task_search(session, deadline, cancellation)
+        self.inner
+            .registry_task_search(session, deadline, cancellation)
     }
     fn delegated_task_search(
         &self,

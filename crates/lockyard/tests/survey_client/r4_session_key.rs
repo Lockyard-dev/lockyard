@@ -472,7 +472,13 @@ fn survey1118_r4_fallback_uses_normal_agent_source_order_before_any_write() {
                     },
                 )
                 .unwrap();
-                lockyard_core::credentials::bind_in(&credentials, &server.url, "team", "claude-test-token").unwrap();
+                lockyard_core::credentials::bind_in(
+                    &credentials,
+                    &server.url,
+                    "team",
+                    "claude-test-token",
+                )
+                .unwrap();
                 cmd.env("LOCKYARD_CREDENTIALS", credentials);
             }
             "mcp-file" => {
@@ -491,7 +497,9 @@ fn survey1118_r4_fallback_uses_normal_agent_source_order_before_any_write() {
         assert_eq!(claude_attempts(&server), 1);
         if source == "mcp-file" {
             assert!(!out.status.success());
-            assert!(String::from_utf8_lossy(&out.stderr).contains("no token for the cloud project"));
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("no token for the cloud project")
+            );
             assert!(writes.is_empty());
             continue;
         }

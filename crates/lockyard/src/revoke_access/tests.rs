@@ -20,6 +20,29 @@ thread_local! {
     static TRANSPORT: RefCell<Option<ureq::Agent>> = const { RefCell::new(None) };
 }
 
+// Test handlers supply a response or panic. Only the ureq boundary needs its error type.
+fn test_agent<F>(reply: F) -> ureq::Agent
+where
+    F: Fn(ureq::Request) -> ureq::Response + Send + Sync + 'static,
+{
+    struct InMemory<F>(F);
+
+    impl<F> ureq::Middleware for InMemory<F>
+    where
+        F: Fn(ureq::Request) -> ureq::Response + Send + Sync + 'static,
+    {
+        fn handle(
+            &self,
+            request: ureq::Request,
+            _: ureq::MiddlewareNext<'_>,
+        ) -> std::result::Result<ureq::Response, ureq::Error> {
+            Ok((self.0)(request))
+        }
+    }
+
+    ureq::builder().middleware(InMemory(reply)).build()
+}
+
 pub(super) fn with_test_transport(client: Client) -> Client {
     match TRANSPORT.with(|transport| transport.borrow().clone()) {
         Some(transport) => client.with_revocation_agent(transport),
@@ -129,23 +152,31 @@ fn bind_key_then_revoke_cli_and_mcp_match_the_canonical_server_scope() {
 
     let observed = Arc::new(Mutex::new(Vec::new()));
     let seen = observed.clone();
-    let agent = ureq::builder()
-        .middleware(move |request: ureq::Request, _: ureq::MiddlewareNext<'_>| {
-            assert_eq!(request.header("Authorization"), Some("Bearer scope-test-fixture"));
-            seen.lock().unwrap().push((request.method().to_owned(), request.url().to_owned()));
-            if request.method() == "GET" {
-                let body = json!({
-                    "workspace_id":WORKSPACE_ID, "key_id":key_id, "algorithm":"Ed25519", "public_key":public_key,
-                });
-                format!(
+    let agent = test_agent(move |request| {
+        assert_eq!(
+            request.header("Authorization"),
+            Some("Bearer scope-test-fixture")
+        );
+        seen.lock()
+            .unwrap()
+            .push((request.method().to_owned(), request.url().to_owned()));
+        if request.method() == "GET" {
+            let body = json!({
+                "workspace_id":WORKSPACE_ID, "key_id":key_id, "algorithm":"Ed25519", "public_key":public_key,
+            });
+            format!(
                     "HTTP/1.1 200 OK\r\nLockyard-Capabilities: revocations_v1\r\nContent-Length: {}\r\n\r\n{body}",
                     body.to_string().len()
-                ).parse()
-            } else {
-                ureq::Response::new(403, "Forbidden", r#"{"status":403,"code":"test_transport_refused"}"#)
-            }
-        })
-        .build();
+                ).parse().expect("valid capabilities response")
+        } else {
+            ureq::Response::new(
+                403,
+                "Forbidden",
+                r#"{"status":403,"code":"test_transport_refused"}"#,
+            )
+            .expect("valid refusal response")
+        }
+    });
     TRANSPORT.set(Some(agent));
 
     for surface in [None, Some(Surface::Compact), Some(Surface::Full)] {
@@ -216,11 +247,7 @@ fn revoke_preflight_uses_the_durable_outcome() {
                 attempted: true,
                 receipt: None,
             };
-            let transport = ureq::builder()
-                .middleware(|_: ureq::Request, _: ureq::MiddlewareNext<'_>| {
-                    panic!("local refusal must not use HTTP")
-                })
-                .build();
+            let transport = test_agent(|_| panic!("local refusal must not use HTTP"));
             TRANSPORT.set(Some(transport));
             let expect = |committed, code: &str, epoch| {
                 for surface in [None, Some(Surface::Compact), Some(Surface::Full)] {
@@ -337,13 +364,9 @@ fn save_signed_receipt(root: &Path, target: RevocationTarget, label: Option<&str
         receipt: Some(signed_receipt(target, &key, now)),
     };
     save(&state.join(format!("{identity}.json")), &pending).unwrap();
-    TRANSPORT.set(Some(
-        ureq::builder()
-            .middleware(|_: ureq::Request, _: ureq::MiddlewareNext<'_>| {
-                panic!("workspace preflight must finish before HTTP")
-            })
-            .build(),
-    ));
+    TRANSPORT.set(Some(test_agent(|_| {
+        panic!("workspace preflight must finish before HTTP")
+    })));
     pending
 }
 
