@@ -10,22 +10,20 @@ import socket
 import subprocess
 import threading
 import tempfile
-import shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
 parser.add_argument("--report", type=Path)
 options = parser.parse_args()
-ROOT = Path(tempfile.mkdtemp(prefix="ly-mcp-e2ee-"))
 BINARY = options.binary.resolve(strict=True)
 WORKSPACE = "123e4567-e89b-12d3-a456-426614174000"
 results = []
 
 
-def run_case(name, has_key=True, server_workspace=WORKSPACE, force_workspace=WORKSPACE,
+def run_case(parent, name, has_key=True, server_workspace=WORKSPACE, force_workspace=WORKSPACE,
              malformed_discovery=False):
-    root = ROOT / name
+    root = parent / name
     root.mkdir(mode=0o700, exist_ok=True)
     project = root / "project"
     (project / ".lockyard").mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -121,22 +119,30 @@ def run_case(name, has_key=True, server_workspace=WORKSPACE, force_workspace=WOR
 
     thread = threading.Thread(target=legacy_fixture)
     thread.start()
-    env = os.environ.copy()
-    for key in ["LOCKYARD_TOKEN", "LOCKYARD_TOKEN_FILE", "LOCKYARD_NODE_CONFIG", "CLAUDE_CODE_SESSION_ID"]:
-        env.pop(key, None)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("LOCKYARD_") and k != "CLAUDE_CODE_SESSION_ID"}
     env.update({"LOCKYARD_URL": url, "LOCKYARD_TOKEN": token, "LOCKYARD_AGENT": "node-fixture",
                 "LOCKYARD_REQUIRE_E2EE": "1", "LOCKYARD_E2EE_WORKSPACE_ID": force_workspace,
                 "XDG_CONFIG_HOME": str(config), "XDG_RUNTIME_DIR": str(runtime.parent),
-                "XDG_STATE_HOME": str(root / "state")})
+                "XDG_STATE_HOME": str(root / "state"), "HOME": str(root),
+                "LOCKYARD_CREDENTIALS": str(config / "lockyard" / "bindings.toml")})
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": "msg_send", "arguments": {"to": "teammate", "body": "MCP-PRIVATE-SENTINEL"}}}
-    result = subprocess.run([str(BINARY), "mcp"], input=json.dumps(call) + "\n", text=True,
-                            capture_output=True, env=env, cwd=project, timeout=20)
-    stop.set()
-    thread.join(timeout=1)
-    legacy.close()
-    runtime_directory.cleanup()
-    server.shutdown()
+    try:
+        # Bind only the synthetic caller to this case's loopback endpoint.
+        binding = subprocess.run([str(BINARY), "--json", "cloud", "bind-key", "--environment"],
+                                 capture_output=True, env=env, cwd=project, timeout=20)
+        assert binding.returncode == 0 and json.loads(binding.stdout)["bound"], name
+        assert not requests and not unexpected_routes, "binding must be local"
+        result = subprocess.run([str(BINARY), "mcp"], input=json.dumps(call) + "\n", text=True,
+                                capture_output=True, env=env, cwd=project, timeout=20)
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+        legacy.close()
+        runtime_directory.cleanup()
+        server.shutdown()
+        server.server_close()
     response = json.loads(result.stdout.splitlines()[-1])
     is_error = response.get("result", {}).get("isError", False) or "error" in response
     posts = [request for request in requests if request["method"] == "POST"]
@@ -159,15 +165,18 @@ def run_case(name, has_key=True, server_workspace=WORKSPACE, force_workspace=WOR
             "legacy_agent_connections": len(legacy_connections), "local_reply_decrypted": expected_success}
 
 
-for name, case_options in [("legacy-off-forced-encrypted", {}), ("missing-key", {"has_key": False}),
-                      ("wrong-workspace", {"server_workspace": "different-workspace"}),
-                      ("missing-workspace-policy", {"force_workspace": ""}),
-                      ("malformed-discovery-refused", {"malformed_discovery": True})]:
-    results.append(run_case(name, **case_options))
+with tempfile.TemporaryDirectory(prefix="ly-mcp-e2ee-") as sandbox:
+    for name, case_options in [
+        ("legacy-off-forced-encrypted", {}),
+        ("missing-key", {"has_key": False}),
+        ("wrong-workspace", {"server_workspace": "different-workspace"}),
+        ("missing-workspace-policy", {"force_workspace": ""}),
+        ("malformed-discovery-refused", {"malformed_discovery": True}),
+    ]:
+        results.append(run_case(Path(sandbox), name, **case_options))
 report = {"binary_sha256": hashlib.sha256(BINARY.read_bytes()).hexdigest(),
           "scope": "actual MCP child + synthetic HTTP fixture; no resource-enforced container or model call", "cases": results}
 if options.report:
     options.report.parent.mkdir(parents=True, exist_ok=True)
     options.report.write_text(json.dumps(report, indent=2) + "\n")
-shutil.rmtree(ROOT)
 print(json.dumps(report, indent=2))

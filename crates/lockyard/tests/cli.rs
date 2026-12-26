@@ -1411,6 +1411,9 @@ fn logout_forgets_one_server_and_login_refuses_a_plain_http_one() {
 fn corrupt_credentials_are_redacted_on_stderr_and_logout_moves_them_aside() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    // Recovery requires a private parent for the create-only backup on Windows.
+    #[cfg(windows)]
+    lockyard_core::windows::private_dir(root).unwrap();
     let credentials = root.join("credentials.toml");
     let url = "https://cloud.test";
     let token = "lk_fake_cli_parse_error_token";

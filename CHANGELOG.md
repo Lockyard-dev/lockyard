@@ -5,6 +5,10 @@ All notable changes to Lockyard are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.23] - 2026-12-26
+
+- Close the active outbox before replacing a compacted queue on Windows and recover the live log after an interrupted replacement.
+
 ## [0.3.22] - 2026-12-26
 
 - Report series appointments, reviewer assignments and the server's decision on whether a lead may contribute.

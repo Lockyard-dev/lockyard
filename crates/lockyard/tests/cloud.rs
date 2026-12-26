@@ -4619,11 +4619,7 @@ fn cloud_status_ten_agent_callers_wait_with_bounded_http_workers() {
     use std::os::unix::net::UnixStream;
     use std::sync::Barrier;
     let server = Server::start();
-    {
-        let mut state = server.state.lock().unwrap();
-        state.latency.response = Duration::from_millis(120);
-        state.latency.keep_alive = true;
-    }
+    server.state.lock().unwrap().latency.keep_alive = true;
     let dir = cloud_project(&server);
     let runtime = tempfile::tempdir().unwrap();
     let _agent = start_agent(dir.path(), runtime.path());
@@ -4633,6 +4629,8 @@ fn cloud_status_ten_agent_callers_wait_with_bounded_http_workers() {
     thread::sleep(Duration::from_millis(800));
     let (requests_before, connections_before) = {
         let mut state = server.state.lock().unwrap();
+        // Delay the measured reads, leaving the startup actor lookup outside the load test.
+        state.latency.response = Duration::from_millis(120);
         state.max_status_reads_in_flight = 0;
         (
             state

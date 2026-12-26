@@ -42,12 +42,28 @@ pub struct Entry {
 }
 
 struct Queue {
-    file: File,
+    file: Option<File>,
     bytes: u64,
     pending: VecDeque<Entry>,
     next: u64,
     waiters: HashMap<u64, Sender<Outcome>>,
     deferred: HashMap<u64, std::time::Instant>,
+}
+
+impl Queue {
+    // A replacement may have failed before or after changing the directory entry.
+    // Reopen the live name without creating a missing journal or assuming its length.
+    fn log(&mut self, dir: &Path) -> io::Result<&mut File> {
+        if self.file.is_none() {
+            let file = private_options()
+                .read(true)
+                .append(true)
+                .open(dir.join(QUEUE_FILE))?;
+            self.bytes = file.metadata()?.len();
+            self.file = Some(file);
+        }
+        Ok(self.file.as_mut().expect("queue log is open"))
+    }
 }
 
 pub struct Outbox {
@@ -105,7 +121,7 @@ impl Outbox {
         Ok(Self {
             dir: dir.to_path_buf(),
             queue: Mutex::new(Queue {
-                file,
+                file: Some(file),
                 bytes: intact as u64,
                 pending,
                 next: last + 1,
@@ -276,19 +292,19 @@ fn store(dir: &Path, queue: &mut Queue, call: Call) -> io::Result<u64> {
     let mut line = serde_json::to_vec(&entry).map_err(io::Error::other)?;
     line.push(b'\n');
     let size = line.len() as u64;
+    queue.log(dir)?;
     if queue.bytes + size > MAX_QUEUE_BYTES {
         compact_pending(dir, queue)?;
         if queue.bytes + size > MAX_QUEUE_BYTES {
             return Err(io::Error::other("the outbox is full"));
         }
     }
-    let written = queue
-        .file
-        .write_all(&line)
-        .and_then(|()| sync_file(&queue.file));
+    let before = queue.bytes;
+    let file = queue.log(dir)?;
+    let written = file.write_all(&line).and_then(|()| sync_file(file));
     if let Err(error) = written {
         // Undo a partial line, or the next entry would fuse with it.
-        let _ = truncate_append(&queue.file, queue.bytes);
+        let _ = truncate_append(file, before);
         return Err(error);
     }
     queue.bytes += size;
@@ -392,8 +408,11 @@ fn compact_pending(dir: &Path, queue: &mut Queue) -> io::Result<()> {
         let bytes = file.metadata()?.len();
         // Keep the existing cursor and done markers until the queue is empty.
         // Together with the compacted log they still preserve every assigned id.
+        // Windows cannot replace a destination with an open handle. The queue
+        // mutex excludes appenders until the synced replacement is installed.
+        drop(queue.file.take());
         lockyard_core::fsio::rename(&temporary, dir.join(QUEUE_FILE))?;
-        queue.file = file;
+        queue.file = Some(file);
         queue.bytes = bytes;
         sync_directory(dir)
     })();
@@ -407,9 +426,9 @@ fn compact(dir: &Path, queue: &mut Queue) -> io::Result<()> {
     // Commit the high-water mark before destroying either source of completion IDs.
     // Every interrupted stage then leaves a cursor, log, or marker that prevents reuse.
     save_cursor(dir, queue.next - 1)?;
-    truncate_append(&queue.file, 0)?;
+    truncate_append(queue.log(dir)?, 0)?;
     queue.bytes = 0;
-    sync_file(&queue.file)?;
+    sync_file(queue.log(dir)?)?;
     fs::remove_file(dir.join(DONE_FILE))?;
     sync_directory(dir)
 }
@@ -514,6 +533,36 @@ mod tests {
         assert_eq!(entry.n, b);
         assert_eq!(body(&entry), "pending");
         assert_eq!(reopened.rejected(), 0);
+    }
+
+    #[test]
+    fn interrupted_replacement_reopens_only_the_existing_log_and_preserves_pending_ids() {
+        let dir = private_tempdir();
+        let outbox = Outbox::open(dir.path()).unwrap();
+        let first = outbox.append(mail("first")).unwrap();
+        let path = dir.path().join(QUEUE_FILE);
+        let held = dir.path().join("held");
+        // Simulate the interval after the append handle has been released.
+        {
+            let mut queue = outbox.lock();
+            drop(queue.file.take());
+            queue.bytes = 0;
+        }
+        fs::rename(&path, &held).unwrap();
+        assert!(outbox.append(mail("refused")).is_err());
+        assert!(!path.exists());
+        fs::rename(&held, &path).unwrap();
+        let second = outbox.append(mail("second")).unwrap();
+        assert_eq!(second, first + 1);
+        assert_eq!(outbox.lock().bytes, fs::metadata(&path).unwrap().len());
+        drop(outbox);
+
+        let reopened = Outbox::open(dir.path()).unwrap();
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(body(&reopened.head(NOW).unwrap()), "first");
+        reopened.finish(first, Ok(Value::Null)).unwrap();
+        let remaining = reopened.head(NOW).unwrap();
+        assert_eq!((remaining.n, body(&remaining)), (second, "second".into()));
     }
 
     #[test]
