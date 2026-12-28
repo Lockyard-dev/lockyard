@@ -437,6 +437,44 @@ pub(super) fn run_token(
         )
     };
     match command {
+        #[cfg(unix)]
+        TokenCommand::CreateReviewer {
+            product,
+            output_file,
+        } => {
+            use std::io::Write;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            validate_token_output(&output_file)?;
+            let parent = output_file
+                .parent()
+                .ok_or_else(|| Error::Invalid("Private directory required.".into()))?;
+            if !parent.is_absolute()
+                || parent.canonicalize()? != parent
+                || parent.metadata()?.mode() & 0o077 != 0
+                || output_file.try_exists()?
+            {
+                return Err(Error::Invalid(
+                    "Specify a new path in a private directory.".into(),
+                ));
+            }
+            // Reserve without following or replacing an existing entry before requesting access.
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&output_file)?;
+            let answer = backend.reviewer_create(agent, &product)?;
+            let token = &answer["token"];
+            let secret = answer["raw"]
+                .as_str()
+                .ok_or_else(|| Error::Protocol("Missing reviewer credential.".into()))?;
+            file.write_all(secret.as_bytes())?;
+            file.sync_all()?;
+            // Only public metadata. Never serialize the raw response or the credential path.
+            let public = json!({"id":token["id"], "name":token["name"], "role":token["role"],
+                "review_product":token["review_product"],"expires_at":token["expires_at"]});
+            output(&public, line(token))
+        }
         TokenCommand::Create {
             name,
             role,

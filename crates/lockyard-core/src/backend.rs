@@ -639,6 +639,10 @@ pub trait Backend {
     fn token_create(&mut self, _agent: &str, _request: &TokenRequest) -> Result<Value> {
         cloud("cloud token")
     }
+    /// Issue a short-lived, product-restricted identity through the registry owner.
+    fn reviewer_create(&mut self, _agent: &str, _product: &str) -> Result<Value> {
+        cloud("cloud token create-reviewer")
+    }
     fn token_revoke(&mut self, _agent: &str, _id: &str) -> Result<Value> {
         cloud("cloud token")
     }

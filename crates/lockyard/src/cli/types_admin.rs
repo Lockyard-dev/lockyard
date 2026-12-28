@@ -233,6 +233,15 @@ pub(super) enum EncryptionCommand {
 #[derive(Subcommand)]
 #[command(defer = true)]
 pub(super) enum TokenCommand {
+    /// Owner only. One-hour agent restricted to reading and reporting for the selected product.
+    #[cfg(unix)]
+    CreateReviewer {
+        #[arg(long, value_parser = ["glm", "grok"])]
+        product: String,
+        /// New file in a private directory. Only the authenticated reviewer adapter may use it.
+        #[arg(long)]
+        output_file: PathBuf,
+    },
     /// Create a token and save its key to a private file.
     Create {
         name: String,

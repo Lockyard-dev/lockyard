@@ -2754,6 +2754,46 @@ impl<T: Transport> Backend for CloudBackend<T> {
         self.post(agent, TOKENS.into(), request)
     }
 
+    fn reviewer_create(&mut self, agent: &str, product: &str) -> Result<Value> {
+        if !matches!(product, "glm" | "grok") || agent != self.session {
+            return Err(Error::Invalid("Invalid reviewer product or caller.".into()));
+        }
+        let owner = self.registry_actor()?;
+        if owner["is_owner"] != true || owner["role"] != "owner" {
+            return Err(Error::Invalid(
+                "An authenticated registry owner is required.".into(),
+            ));
+        }
+        let name = format!("{product}-{}", ulid().to_ascii_lowercase());
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Invalid("System clock unavailable.".into()))?
+            .as_millis() as i64;
+        let until = millis + 3_600_000;
+        let reply = self.post(
+            agent,
+            TOKENS.into(),
+            &json!({
+                "name":name, "role":"agent", "review_product":product, "expires_at":rfc3339(until)
+            }),
+        )?;
+        let issued = &reply["token"];
+        if issued["role"] != "agent"
+            || issued["review_product"] != product
+            || issued["name"] != name
+            || !issued["revoked_at"].is_null()
+            || !issued["id"].is_string()
+            || issued["expires_at"].as_str().and_then(parse_rfc3339) != Some(until)
+            || reply["raw"].as_str().is_none_or(str::is_empty)
+        {
+            return Err(Error::Protocol(
+                "Unconfirmed reviewer issuance. Reconcile the owner's token list before retrying."
+                    .into(),
+            ));
+        }
+        Ok(reply)
+    }
+
     fn token_revoke(&mut self, agent: &str, id: &str) -> Result<Value> {
         self.post(agent, format!("{TOKENS}/{}/revoke", encode(id)), &json!({}))
     }
@@ -4927,6 +4967,46 @@ mod tests {
             (history[0].agent.as_str(), history[0].action.as_str()),
             ("bob", "claimed")
         );
+    }
+
+    #[test]
+    fn reviewer_issuance_checks_the_owner_and_product_before_writing() {
+        let (server, mut cloud) = backend(vec![json!({"role":"agent","is_owner":false})]);
+        assert!(cloud.reviewer_create("other", "glm").is_err());
+        for invalid in ["", "agent", "claude", "codexhigh", "Grok"] {
+            assert!(cloud.reviewer_create("me", invalid).is_err());
+        }
+        assert!(cloud.reviewer_create("me", "glm").is_err());
+        sees(&server, &[("GET", "/api/v1/registry/actor")]);
+    }
+
+    #[test]
+    fn reviewer_issuance_sends_a_scoped_request_and_rejects_unrestricted_replies() {
+        for product in ["glm", "grok"] {
+            let (server, mut cloud) = backend(vec![
+                json!({"role":"owner","is_owner":true}),
+                json!({"token":{"role":"agent","review_product":null},"raw":"fictional"}),
+            ]);
+            assert!(cloud.reviewer_create("me", product).is_err());
+            let seen = sees(
+                &server,
+                &[("GET", "/api/v1/registry/actor"), ("POST", TOKENS)],
+            );
+            assert_eq!(seen[1].body["role"], "agent");
+            assert_eq!(seen[1].body["review_product"], product);
+            assert!(
+                seen[1].body["name"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{product}-"))
+            );
+            let until = parse_rfc3339(seen[1].body["expires_at"].as_str().unwrap()).unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            assert!((3_500_000..=3_600_000).contains(&(until - now)));
+        }
     }
 
     #[test]
