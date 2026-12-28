@@ -374,6 +374,24 @@ pub(super) fn run_task(
             }
             return output(&data, data.to_string());
         }
+        TaskCommand::CorrectCodeType {
+            id,
+            expected_version,
+            evidence,
+            if_history,
+            key,
+        } => {
+            let session = resolve_agent(agent)?;
+            chat_principal(store, &session, true)?;
+            let data = store.registry_correct_code_type(
+                &session,
+                &id,
+                expected_version,
+                &evidence,
+                if_history.as_deref().zip(key.as_deref()),
+            )?;
+            return output(&data, data.to_string());
+        }
         TaskCommand::SeriesWrite {
             id,
             action,

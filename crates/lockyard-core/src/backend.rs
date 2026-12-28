@@ -443,6 +443,17 @@ pub trait Backend {
     fn registry_series(&self, _id: &str) -> Result<Value> {
         cloud("task series")
     }
+    /// Preview the submitted history. Only a confirmed owner may apply its correction.
+    fn registry_correct_code_type(
+        &self,
+        _agent: &str,
+        _id: &str,
+        _version: i64,
+        _evidence: &str,
+        _confirm: Option<(&str, &str)>,
+    ) -> Result<Value> {
+        cloud("task correct-code-type")
+    }
     fn registry_series_write(
         &self,
         _agent: &str,

@@ -1305,6 +1305,16 @@ impl<T: Transport> Backend for CloudBackend<T> {
     fn registry_series(&self, id: &str) -> Result<Value> {
         crate::registry::series(self, id)
     }
+    fn registry_correct_code_type(
+        &self,
+        agent: &str,
+        id: &str,
+        version: i64,
+        evidence: &str,
+        confirm: Option<(&str, &str)>,
+    ) -> Result<Value> {
+        crate::registry::correct_code_type(self, agent, id, version, evidence, confirm)
+    }
     fn registry_series_write(
         &self,
         agent: &str,

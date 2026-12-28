@@ -703,6 +703,156 @@ pub(crate) fn series<T: Transport>(backend: &CloudBackend<T>, id: &str) -> Resul
     }
 }
 
+// Pin the complete ordered public history. Include its payloads in the digest, never in stdout.
+fn history_digest(events: &[Value]) -> String {
+    let encoded = serde_json::to_vec(events).expect("registry history is JSON");
+    ring::digest::digest(&ring::digest::SHA256, &encoded)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn stable_submission(mut item: Value) -> Value {
+    if let Some(fields) = item.as_object_mut() {
+        for name in ["type", "version", "updated_at"] {
+            fields.remove(name);
+        }
+    }
+    item
+}
+
+pub(crate) fn correct_code_type<T: Transport>(
+    backend: &CloudBackend<T>,
+    agent: &str,
+    id: &str,
+    version: i64,
+    evidence: &str,
+    confirm: Option<(&str, &str)>,
+) -> Result<Value> {
+    let invalid = || {
+        Error::Invalid("Expected a submitted housekeeping task, exact version, commit evidence and unchanged history.".into())
+    };
+    let uncertain = || {
+        Error::Protocol(
+            "Correction unconfirmed. Read the history before retrying with the same operation key."
+                .into(),
+        )
+    };
+    let task = checked_string_id(id)?;
+    if task != id
+        || !(1..i32::MAX as i64).contains(&version)
+        || !evidence
+            .split_once(':')
+            .is_some_and(|(sha, path)| series_digest(&json!(sha), 40) && !path.trim().is_empty())
+        || confirm
+            .is_some_and(|(digest, key)| !series_digest(&json!(digest), 64) || !series_ulid(key))
+    {
+        return Err(invalid());
+    }
+    let history = || -> Result<Vec<Value>> {
+        let call = Call::get(agent, format!("{ITEMS}/{id}/history"));
+        let Value::Array(events) = backend.call_cloud(&call)? else {
+            return Err(uncertain());
+        };
+        Ok(events)
+    };
+    let before = item_by_id(backend, id, false)?;
+    let records = history()?;
+    let corrected = before["type"] == "code" && before["version"] == version + 1;
+    let original = if corrected {
+        records.split_last().ok_or_else(uncertain)?.1
+    } else {
+        &records[..]
+    };
+    let submitted = original.last().ok_or_else(invalid)?;
+    let seq = submitted["seq"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .ok_or_else(invalid)?;
+    if (!corrected && (before["type"] != "housekeeping" || before["version"] != version))
+        || before["id"] != id
+        || before["actor"] != "agent"
+        || before["status"] != "review"
+        || before["target"] != "code_accepted"
+        || before["verification"] != "auto"
+        || before["paths"].as_array().is_none_or(Vec::is_empty)
+        || !matches!(before["evidence"].as_array().map(Vec::as_slice), Some([e]) if e["kind"] == "commit" && e["value"] == evidence)
+        || original
+            .iter()
+            .any(|e| e["item_id"] != id || e["op"] == "type_corrected")
+        || !matches!(
+            submitted["op"].as_str(),
+            Some("transitioned" | "batch_transitioned")
+        )
+        || submitted["actor_role"] != "agent"
+        || submitted["to_status"] != "review"
+        || submitted["from_status"] == "review"
+        || submitted["payload"]["version"] != version
+        || submitted["payload"]["type"] != "housekeeping"
+        || submitted["payload"]["evidence"] != before["evidence"]
+    {
+        return Err(invalid());
+    }
+    let digest = history_digest(original);
+    if confirm.is_some_and(|(expected, _)| expected != digest) {
+        return Err(invalid());
+    }
+    let mut result = json!({"task":id, "status":"review", "version":before["version"], "type":before["type"],
+        "submission_seq":seq, "history_sha256":digest, "original_events":original.len(),
+        "paths":before["paths"], "evidence":evidence,"applied":false});
+    let (after, events) = if corrected {
+        // A lost response must not trigger a second mutation. Reconcile from the event log.
+        (before.clone(), records.clone())
+    } else if let Some((_, key)) = confirm {
+        let mut call = Call::write(
+            agent,
+            "POST",
+            format!("{ITEMS}/{id}/correct-code-type"),
+            json!({"expected_version":version}),
+        );
+        call.key = Some(key.into());
+        let reply = backend.call_cloud(&call)?;
+        let current = item_by_id(backend, id, false)?;
+        if reply["id"] != id
+            || reply["type"] != "code"
+            || reply["version"] != version + 1
+            || stable_submission(reply) != stable_submission(current.clone())
+        {
+            return Err(uncertain());
+        }
+        result["applied"] = json!(true);
+        (current, history()?)
+    } else {
+        return Ok(result);
+    };
+    let (event, prefix) = events.split_last().ok_or_else(uncertain)?;
+    if prefix != original
+        || after["type"] != "code"
+        || after["version"] != version + 1
+        || stable_submission(after.clone()) != stable_submission(before)
+        || event["item_id"] != id
+        || event["op"] != "type_corrected"
+        || event["actor_role"] != "owner"
+        || event["from_status"] != "review"
+        || event["to_status"] != "review"
+        || event["seq"].as_i64().is_none_or(|next| next <= seq)
+        || event["payload"]["previous_type"] != "housekeeping"
+        || event["payload"]["submission_seq"] != seq
+        || event["payload"]["version"] != version + 1
+        || event["payload"]["type"] != "code"
+        || event["payload"]["evidence"] != after["evidence"]
+    {
+        return Err(uncertain());
+    }
+    result["version"] = after["version"].clone();
+    result["type"] = after["type"].clone();
+    result["corrected_seq"] = event["seq"].clone();
+    result["events"] = json!(events.len());
+    result["verified_history"] = json!(true);
+    Ok(result)
+}
+
 pub(crate) fn series_write<T: Transport>(
     backend: &CloudBackend<T>,
     agent: &str,
@@ -806,6 +956,162 @@ mod tests {
 
     use lockyard_core::Backend;
     use std::sync::Mutex;
+
+    const COMMIT_VALUE: &str = "1111111111111111111111111111111111111111:docs/source.md";
+    const CORRECT_ID: &str = "FE-0086";
+
+    struct CorrectionTransport {
+        responses: Mutex<std::collections::VecDeque<Value>>,
+        calls: Mutex<Vec<Call>>,
+    }
+    impl Transport for CorrectionTransport {
+        fn call(&self, call: &Call) -> std::result::Result<Value, ClientError> {
+            self.calls.lock().unwrap().push(call.clone());
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected HTTP call"))
+        }
+    }
+    fn correction_backend(items: Vec<Value>) -> CloudBackend<CorrectionTransport> {
+        CloudBackend::new(
+            CorrectionTransport {
+                responses: Mutex::new(items.into()),
+                calls: Mutex::new(vec![]),
+            },
+            "owner",
+        )
+    }
+    fn correction_fixture() -> (Value, Value, Value, Value, String) {
+        let before = json!({"id":CORRECT_ID,"type":"housekeeping","actor":"agent","version":4,
+            "paths":["fixture/docs"],"status":"review","target":"code_accepted","verification":"auto",
+            "evidence":[{"kind":"commit","value":COMMIT_VALUE}],"acceptance":"keep"});
+        let mut after = before.clone();
+        after["version"] = json!(5);
+        after["type"] = json!("code");
+        let submitted = json!({"seq":16,"item_id":CORRECT_ID,"op":"transitioned","actor_role":"agent",
+            "from_status":"active","to_status":"review","payload":before});
+        let mut payload = after.clone();
+        payload["previous_type"] = json!("housekeeping");
+        payload["submission_seq"] = json!(16);
+        let event = json!({"seq":22,"item_id":CORRECT_ID,"op":"type_corrected","actor_role":"owner",
+            "from_status":"review","to_status":"review","payload":payload});
+        let digest = history_digest(std::slice::from_ref(&submitted));
+        (
+            before,
+            json!([submitted]),
+            after,
+            json!([submitted, event]),
+            digest,
+        )
+    }
+    #[test]
+    fn correct_code_type_requires_previewed_history_and_verifies_one_append() {
+        let (before, history, after, events, digest) = correction_fixture();
+        let b = correction_backend(vec![
+            before.clone(),
+            history.clone(),
+            before,
+            history,
+            after.clone(),
+            after.clone(),
+            events.clone(),
+            after,
+            events,
+        ]);
+        let run = |confirm| {
+            b.registry_correct_code_type("owner", CORRECT_ID, 4, COMMIT_VALUE, confirm)
+                .unwrap()
+        };
+        let preview = run(None);
+        assert_eq!(preview["history_sha256"], digest);
+        assert_eq!(preview["applied"], false);
+        assert_eq!(b.transport.calls.lock().unwrap().len(), 2);
+        let apply = run(Some((&digest, SERIES_KEY)));
+        let reconcile = run(Some((&digest, SERIES_KEY)));
+        assert_eq!(apply["applied"], true);
+        assert_eq!(reconcile["applied"], false);
+        for report in [apply, reconcile] {
+            assert_eq!(report["verified_history"], true);
+            assert_eq!(report["events"], 2);
+            assert_eq!(report["history_sha256"], digest);
+            assert_eq!(report["version"], 5);
+        }
+        let calls = b.transport.calls.lock().unwrap();
+        let posts: Vec<_> = calls.iter().filter(|c| c.method != "GET").collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].method, "POST");
+        assert_eq!(
+            posts[0].path,
+            "/api/v1/registry/items/FE-0086/correct-code-type"
+        );
+        assert_eq!(posts[0].key.as_deref(), Some(SERIES_KEY));
+        assert_eq!(posts[0].body, Some(json!({"expected_version":4})));
+    }
+    #[test]
+    fn correct_code_type_fails_closed_before_mutation() {
+        let (before, history, _, _, digest) = correction_fixture();
+        let changed = "2".repeat(64);
+        for (v, evidence, expected) in [
+            (3, COMMIT_VALUE, digest.as_str()),
+            (4, COMMIT_VALUE, changed.as_str()),
+            (4, "1111111111111111111111111111111111111111:other", &digest),
+        ] {
+            let b = correction_backend(vec![before.clone(), history.clone()]);
+            assert!(
+                b.registry_correct_code_type(
+                    "owner",
+                    CORRECT_ID,
+                    v,
+                    evidence,
+                    Some((expected, SERIES_KEY))
+                )
+                .is_err()
+            );
+            assert!(
+                b.transport
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|c| c.method == "GET")
+            );
+        }
+    }
+    #[test]
+    fn correct_code_type_rejects_replaced_history_changed_submission_and_wrong_correction() {
+        let (before, history, after, events, digest) = correction_fixture();
+        for change in 0..5 {
+            let mut observed = after.clone();
+            let mut log = events.clone();
+            match change {
+                0 => log[0]["seq"] = json!(12),
+                1 => observed["acceptance"] = json!("changed"),
+                2 => log[1]["payload"]["submission_seq"] = json!(17),
+                3 => log[1]["actor_role"] = json!("agent"),
+                _ => log.as_array_mut().unwrap().push(events[1].clone()),
+            }
+            let b = correction_backend(vec![
+                before.clone(),
+                history.clone(),
+                observed.clone(),
+                observed,
+                log,
+            ]);
+            assert!(
+                b.registry_correct_code_type(
+                    "owner",
+                    CORRECT_ID,
+                    4,
+                    COMMIT_VALUE,
+                    Some((&digest, SERIES_KEY))
+                )
+                .is_err()
+            );
+        }
+    }
 
     const SERIES_KEY: &str = "01J4QNTXXT9E7QBY3R2N6KX0AZ";
     fn series_record() -> Value {

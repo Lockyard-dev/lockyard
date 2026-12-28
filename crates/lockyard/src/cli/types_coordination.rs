@@ -363,6 +363,22 @@ pub(super) enum TaskCommand {
         #[arg(long, required = true)]
         no_extra_writers: bool,
     },
+    /// Owner only. Preview a housekeeping to code correction of a submitted task.
+    CorrectCodeType {
+        #[arg(value_parser=task_key)]
+        id: String,
+        #[arg(long)]
+        expected_version: i64,
+        /// Exact submitted commit evidence, including the full SHA and path.
+        #[arg(long)]
+        evidence: String,
+        /// Apply only to the history SHA-256 from the read-only preview.
+        #[arg(long, requires = "key")]
+        if_history: Option<String>,
+        /// Stable operation ULID. Omit both confirmation arguments for a read-only check.
+        #[arg(long, requires = "if_history")]
+        key: Option<String>,
+    },
     /// Send an explicit series operation. Retain the same ULID and file on retry.
     SeriesWrite {
         #[arg(value_parser=task_key)]
