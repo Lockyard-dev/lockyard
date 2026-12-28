@@ -5,6 +5,11 @@ All notable changes to Lockyard are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.26] - 2026-12-28
+
+- Let owners preview and correct the type of a submitted housekeeping task while preserving its history and evidence.
+- Let owners create short-lived reviewer credentials scoped to a single review product.
+
 ## [0.3.25] - 2026-12-26
 
 - Bound foreground SQLite lock waits by the original call deadline, including late wakeups and contention on later statements.
